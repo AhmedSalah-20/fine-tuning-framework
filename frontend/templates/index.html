@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Ooredoo Enterprise AI - Fine-Tuning</title>
+    <!-- Import des polices et icons -->
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <div class="app-container">
+        <!-- SIDEBAR -->
+        <aside class="sidebar">
+            <div>
+                <div class="sidebar-header">
+                    <img src="/static/logo-ooredoo.png" alt="Ooredoo" class="ooredoo-logo" onerror="this.src='https://upload.wikimedia.org/wikipedia/commons/thumb/c/c5/Ooredoo_logo.svg/512px-Ooredoo_logo.svg.png'">
+                </div>
+                
+                <!-- SIDEBAR MENU -->
+<div class="sidebar-menu">
+    <p class="menu-label">WORKSPACE</p>
+    
+    <!-- 🟢 مشترك: Executive Overview -->
+    <button class="menu-btn active" onclick="switchTab('overview')">
+        <i class="fas fa-chart-pie"></i> Executive Overview
+        <span class="active-dot"></span>
+    </button>
+
+    <!-- ⚙️ خاص بالـ MLOps Engineer -->
+    {% if user_role == 'mlops' %}
+        <button class="menu-btn" onclick="switchTab('pipeline')"><i class="fas fa-database"></i> Data Pipeline</button>
+        <button class="menu-btn" onclick="switchTab('config')"><i class="fas fa-cog"></i> LoRA & Quantization</button>
+        <button class="menu-btn" onclick="switchTab('training')"><i class="fas fa-rocket"></i> Active Training</button>
+        <button class="menu-btn" onclick="switchTab('benchmarking')"><i class="fas fa-balance-scale"></i> Benchmarking</button>
+    {% endif %}
+
+    <!-- 👑 خاص بالـ Administrateur -->
+    {% if user_role == 'admin' %}
+        <button class="menu-btn" onclick="switchTab('user-management')"><i class="fas fa-users-cog"></i> User Management</button>
+    {% endif %}
+
+    <!-- 🟢 مشترك: Voice Chatbot -->
+    <button class="menu-btn" onclick="switchTab('chatbot')"><i class="fas fa-comment-dots"></i> Voice Chatbot</button>
+</div>
+            </div>
+
+            <!-- USER PROFILE FOOTER -->
+            <div class="user-profile">
+                <div class="avatar" id="sidebar-avatar">{{ user_name[:2] | upper }}</div>
+                <div class="user-info">
+                    <h4 id="sidebar-name">{{ user_name }}</h4>
+                   
+                        <p id="sidebar-role">Chargement...</p>
+                </div>
+            </div>
+        </aside>
+
+        <!-- MAIN CONTENT -->
+        <main class="main-content">
+            <!-- TOP NAVBAR -->
+            <header class="top-nav">
+                <h2 id="page-title"><i class="fas fa-chart-pie"></i> Executive Overview</h2>
+                <div class="top-controls" style="display: flex; align-items: center; gap: 15px;">
+                    <select class="model-selector">
+                        <option>ooredoo-llm-v1</option>
+                        <option>ooredoo-stt-whisper</option>
+                        <option>ooredoo-tts-vits</option>
+                    </select>
+                    <div class="avatar small" id="nav-avatar">{{ user_name[:2] | upper }}</div>
+                    <button onclick="logout()" class="logout-nav-btn" title="Déconnexion">
+                        <i class="fas fa-sign-out-alt"></i> <span>Quitter</span>
+                    </button>
+                </div>
+            </header>
+
+            <div class="scrollable-content">
+    <!-- 🟢 مشترك -->
+    {% include 'components/overview.html' %}
+    {% include 'components/chatbot.html' %}
+
+    <!-- ⚙️ خاص بالـ MLOps -->
+    {% if user_role == 'mlops' %}
+        {% include 'components/pipeline.html' %}
+        {% include 'components/config.html' %}
+        {% include 'components/training.html' %}
+        {% include 'components/benchmarking.html' %}
+    {% endif %}
+
+    <!-- 👑 خاص بالـ Admin -->
+    {% if user_role == 'admin' %}
+        {% include 'components/user_management.html' %}
+    {% endif %}
+</div>
+        </main>
+    </div>
+
+    <script src="/static/script.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
+</body>
+</html>

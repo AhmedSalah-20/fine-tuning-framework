@@ -1,0 +1,116 @@
+
+dataset:
+  huggingface: "linagora/linto-dataset-audio-ar-tn"  
+  # Dataset splits
+  train_split: "train"
+  test_split: "test"
+   # Columns names
+  audio_column: "audio"
+  text_column: "transcript"
+  # Duration filtering
+  min_duration: 1.0
+  max_duration: 20.0
+# Text cleaning
+  lowercase: true
+  remove_punctuation: true
+  clean_regex: '[,\?\.\!\-\;\:\"\%“”]'
+  # Validation split
+  val_size: 300
+  streaming: False   
+  sampling_rate: 16000        
+
+  
+model:
+  model_id: "openai/whisper-small"
+  language: "ar"
+  task: "transcribe"
+  max_label_length: 448
+
+# =========================
+# LoRA / QLoRA CONFIG
+# =========================
+
+peft:
+
+  use_lora: true
+
+  lora_r: 8
+
+  lora_alpha: 16
+
+  lora_dropout: 0.05
+
+
+  target_modules:
+
+    - q_proj
+    - v_proj
+
+
+
+  use_4bit: true
+
+
+
+# =========================
+# TRAINING CONFIG
+# =========================
+
+
+training:
+
+
+  output_dir: "./outputs/whisper-ar"
+
+
+  num_train_epochs: 3
+
+
+  per_device_train_batch_size: 2
+
+
+  per_device_eval_batch_size: 2
+
+
+  gradient_accumulation_steps: 8
+
+
+
+  learning_rate: 0.00001
+
+
+  warmup_steps: 100
+
+
+
+  fp16: true
+
+
+
+  evaluation_strategy: "steps"
+
+
+  eval_steps: 500
+
+
+  save_steps: 500
+
+
+  logging_steps: 50
+
+
+
+  save_total_limit: 2
+
+
+
+  load_best_model_at_end: true
+
+
+
+  metric_for_best_model: "wer"
+
+
+
+  greater_is_better: false
+
