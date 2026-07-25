@@ -1,18 +1,26 @@
-import os
+import hashlib
 import yaml
 from datasets import Audio
-from huggingface_hub import snapshot_download
-from src.base.data_sources import load_by_source
+from src.base.base_pipeline import BasePipeline
+from src.base.data_sources import load_by_source, resolve_audio_column
+from src.base.text_utils import fix_encoding, normalize_whitespace
 import numpy as np
 
-class TTSPipeline:
+class TTSPipeline(BasePipeline):
+    """
+    JDID (stretch goal §6/§4.7): tawa TTSPipeline y'extendi BasePipeline sa7i7,
+    kifma STTPipeline. Constructeur (config/config_path) w run() baqyin identiques
+    bech app.py ma yeb9ach besoin taghyir — bark internal method names tbadlou
+    (load_data->load, process_silver->silver, process_gold->gold).
+    """
     def __init__(self, config=None, config_path="configs/tts_config.yaml"):
         if config is not None:
-            self.config = config
+            cfg = config
         else:
             with open(config_path, "r", encoding="utf-8") as f:
-                self.config = yaml.safe_load(f)
-                
+                cfg = yaml.safe_load(f)
+
+        super().__init__(cfg)
         self.dataset_config = self.config.get("dataset", {})
         self.col_text = "sentence"
         self.col_audio = "audio"
@@ -27,11 +35,23 @@ class TTSPipeline:
         fel dataset, nesta3mlouha kima hiya. Ken ma configurach, nrawa7ou lel
         auto-détection kima qbal. Ken lawla wala loukha ma na5dmech, error clair
         wa9t l'crash silencieux (kolha rows yetfiltrew barra fel Silver layer).
+
+        JDID (Point 2 généralisé): ken el user configura text_column/audio_column
+        EXPLICITEMENT ama l'valeur MOJOUDACH fel dataset (typo, wela metadata.csv
+        mel "Local Audio Folder" fiha colonnes okhrin) — qbal, kant tsakket w
+        traja3 lel auto-détection (yenajem yle9i colonne GHALTA b'sacana!). Tawa
+        raise ValueError direct, mahich silent fallback.
         """
         configured_text = self.dataset_config.get("text_column")
         configured_audio = self.dataset_config.get("audio_column")
 
-        if configured_text and configured_text in columns:
+        if configured_text:
+            if configured_text not in columns:
+                raise ValueError(
+                    f"Configured text_column '{configured_text}' not found in the dataset. "
+                    f"Available columns: {columns}. Check Advanced Configuration or, if using "
+                    f"'Local Audio Folder' source, your metadata.csv/jsonl column names."
+                )
             self.col_text = configured_text
         else:
             text_candidates = ["sentence", "text", "transcription", "normalized_text"]
@@ -43,7 +63,13 @@ class TTSPipeline:
                 )
             self.col_text = found
 
-        if configured_audio and configured_audio in columns:
+        if configured_audio:
+            if configured_audio not in columns:
+                raise ValueError(
+                    f"Configured audio_column '{configured_audio}' not found in the dataset. "
+                    f"Available columns: {columns}. Check Advanced Configuration or, if using "
+                    f"'Local Audio Folder' source, your metadata.csv/jsonl column names."
+                )
             self.col_audio = configured_audio
         else:
             audio_candidates = ["audio", "speech", "wav"]
@@ -57,77 +83,36 @@ class TTSPipeline:
 
         print(f"🔍 TTS Format - Text: '{self.col_text}', Audio: '{self.col_audio}'")
 
-    def _resolve_bare_audio_filenames(self, dataset, hub_repo_id):
-        """
-        JDID: confirmé 3la Elyadata/TunArTTS — el metadata CSV/TSV mte3 barcha
-        HF audio datasets fih ken sma el fichier ("0337.wav"), mahich chemin
-        kmel wala bytes mrap9in, w le fichiers .wav el 7a9i9iyin mawjoudin
-        f'sous-dossier akhar mel repo (ex: dataset/wav/). load_dataset() bel CSV
-        generic loader ma yjibch ken el metadata, ki tzid tcasti l'colonne l'Audio,
-        el chemin ma yetla9ach → [Errno 2] No such file or directory.
-
-        Fix: ken el valeur mte3 audio column plain string w mahich chemin mawjoud,
-        n7amlou snapshot kemel mel repo (kolla les fichiers, cached mel marra
-        el jeya) w nbniw index {filename: chemin kmel} bech npdated el column.
-        """
-        if len(dataset) == 0:
-            return dataset
-
-        sample_val = dataset[0][self.col_audio]
-        if not isinstance(sample_val, str) or os.path.exists(sample_val) or sample_val.startswith(("http://", "https://")):
-            return dataset  # déjà chemin valide / URL / pas un string — ma7ajitich
-
-        print(f"📁 '{self.col_audio}' looks like bare filenames — downloading full repo snapshot to resolve real paths...")
-        snapshot_dir = snapshot_download(repo_id=hub_repo_id, repo_type="dataset")
-
-        filename_index = {}
-        for root, _, files in os.walk(snapshot_dir):
-            for fname in files:
-                if fname.lower().endswith((".wav", ".mp3", ".flac", ".ogg")):
-                    filename_index[fname] = os.path.join(root, fname)
-
-        print(f"📁 Indexed {len(filename_index)} audio files from the snapshot")
-
-        missing = {"count": 0}
-
-        def _resolve(example):
-            fname = example[self.col_audio]
-            resolved = filename_index.get(fname)
-            if resolved is None:
-                missing["count"] += 1
-                example[self.col_audio] = None  # ma tla9ach — Silver's has_audio filter yenehiha
-            else:
-                example[self.col_audio] = resolved
-            return example
-
-        dataset = dataset.map(_resolve)
-        if missing["count"] > 0:
-            print(f"⚠️ {missing['count']} audio filenames could not be resolved in the snapshot")
-        return dataset
-
-    def load_data(self):
+    def load(self):
         # JDID: naqraw "source" mel config bech nnajmou n7amlou JSONL/CSV/Parquet/
-        # audio_folder, mahich ken Hugging Face Hub id (§4.2)
+        # audio_folder, mahich ken Hugging Face Hub id (§4.2). Renamed mel
+        # load_data() bech ykoun consistent m3a BasePipeline/STTPipeline.
         source = self.dataset_config.get("source", "huggingface")
         dataset_path = self.dataset_config.get("path") or self.dataset_config.get(
-            "huggingface", "mozilla-foundation/common_voice_13_0"
+            "huggingface", "Elyadata/TunArTTS"
         )
+        max_samples = self.dataset_config.get("max_samples")
         print(f"📥 Loading TTS dataset from {source.upper()}: {dataset_path}")
+        if max_samples:
+            print(f"🔢 max_samples={max_samples} — debug limit active, only a slice will be processed")
 
         train_split = self.dataset_config.get("train_split", "train")
 
-        raw = load_by_source(source, dataset_path, train_split=train_split, test_split="test")
+        raw = load_by_source(source, dataset_path, train_split=train_split, test_split="test",
+                              max_samples=max_samples)
         ds_train, ds_test = raw["train"], raw["test"]
 
         self.detect_format(ds_train.column_names)
 
-        # JDID: résoudre les bare filenames (ex: "0337.wav") vers de vrais chemins
-        # AVANT le cast_column — une fois casté en Audio, l'accès déclenche déjà
-        # une tentative de décodage, trop tard pour les corriger proprement.
-        if source == "huggingface":
-            ds_train = self._resolve_bare_audio_filenames(ds_train, dataset_path)
-            if ds_test is not None:
-                ds_test = self._resolve_bare_audio_filenames(ds_test, dataset_path)
+        # JDID (Point 1): résoudre les bare filenames (ex: "0337.wav") vers de vrais
+        # chemins AVANT le cast_column — une fois casté en Audio, l'accès déclenche
+        # déjà une tentative de décodage, trop tard pour corriger proprement. Marche
+        # maintenant pour source huggingface (snapshot complet) ET sources locales
+        # (audio_base_dir configuré) — mahich ken HF kifma qbal.
+        base_dir = self.dataset_config.get("audio_base_dir")
+        ds_train = resolve_audio_column(ds_train, self.col_audio, source, dataset_path, base_dir=base_dir)
+        if ds_test is not None:
+            ds_test = resolve_audio_column(ds_test, self.col_audio, source, dataset_path, base_dir=base_dir)
 
         target_sr = self.dataset_config.get("target_sample_rate", 22050)
         ds_train = ds_train.cast_column(self.col_audio, Audio(sampling_rate=target_sr))
@@ -202,64 +187,124 @@ class TTSPipeline:
             
         return None, None
 
-    def process_silver(self, dataset):
-        print("🧼 Silver layer: Filtering empty text, missing/corrupted audio, and duration...")
+    def silver(self, dataset):
+        """
+        JDID: renamed mel process_silver().
+        - Point 4/5: text cleaning avant le filtrage — fix_encoding() (mojibake)
+          et normalize_whitespace() (espaces, PAS la ponctuation — TTS a besoin
+          de la ponctuation pour la prosodie). Toggleable séparément via config.
+        - Point 3: dedup 3la HASH DE L'AUDIO (mahich text) — mm raisonnement que
+          STT: texte identique avec audio différent est une diversité normale.
+        """
+        print("🧼 Silver layer: Cleaning text, filtering empty/corrupted/duplicate rows...")
 
-        # JDID: TTS ma3andouch 7atta filtre duration (STT 3andou), w corrupt files
-        # kanou ycrashiw el pipeline el kemla — tawa mowa7ad m3a STT.
+        clean_text_enabled = self.dataset_config.get("clean_text", True)
+        fix_enc_enabled = self.dataset_config.get("fix_encoding", True)
+        deduplicate = self.dataset_config.get("deduplicate", True)
+
+        if clean_text_enabled or fix_enc_enabled:
+            def _clean_text_batch(batch):
+                cleaned = []
+                for text in batch[self.col_text]:
+                    val = str(text) if text is not None else ""
+                    if fix_enc_enabled:
+                        val = fix_encoding(val)
+                    if clean_text_enabled:
+                        val = normalize_whitespace(val)
+                    cleaned.append(val)
+                batch[self.col_text] = cleaned
+                return batch
+
+            print("⏳ Cleaning text (encoding recovery + whitespace, punctuation kept for prosody)...")
+            dataset = dataset.map(_clean_text_batch, batched=True)
+
         min_dur = float(self.dataset_config.get("min_duration", 0.0))
         max_dur = float(self.dataset_config.get("max_duration", 30.0))
-        skipped = {"count": 0}
+
+        report = {"empty_text": 0, "corrupted": 0, "bad_duration": 0, "duplicate_audio": 0}
+        seen_audio_hashes = set()
 
         def filter_valid(example):
             try:
                 text_val = example.get(self.col_text)
-                has_text = bool(text_val and str(text_val).strip())
-                if not has_text:
+                if not (text_val and str(text_val).strip()):
+                    report["empty_text"] += 1
                     return False
 
                 audio_val = example.get(self.col_audio)
                 if audio_val is None:
+                    report["corrupted"] += 1
                     return False
 
                 arr, sr = self.extract_audio_info(audio_val)
                 if arr is None or sr is None:
-                    skipped["count"] += 1
+                    report["corrupted"] += 1
                     return False
 
                 duration = len(arr) / sr
-                return min_dur <= duration <= max_dur
+                if not (min_dur <= duration <= max_dur):
+                    report["bad_duration"] += 1
+                    return False
+
+                if deduplicate:
+                    audio_hash = hashlib.md5(np.asarray(arr).tobytes()).hexdigest()
+                    if audio_hash in seen_audio_hashes:
+                        report["duplicate_audio"] += 1
+                        return False
+                    seen_audio_hashes.add(audio_hash)
+
+                return True
             except Exception:
-                skipped["count"] += 1
+                report["corrupted"] += 1
                 return False
 
         result = dataset.filter(filter_valid)
-        if skipped["count"] > 0:
-            print(f"⚠️ Skipped {skipped['count']} row(s) with corrupted/unreadable audio")
+        self.quality_report = report
+        dropped = sum(report.values())
+        if dropped:
+            print(f"⚠️ Silver filtering dropped {dropped} row(s): {report}")
         return result
 
-    def process_gold(self, dataset):
+    def gold(self, dataset):
+        """JDID: renamed mel process_gold()."""
         print("🏆 Gold layer: Normalizing text for TTS...")
         def normalize(example):
             text = str(example[self.col_text]).strip()
             return {"tts_normalized_text": text}
         return dataset.map(normalize)
-        
-    def run(self):
-        raw_data = self.load_data()
+
+    def split(self, dataset):
+        """
+        JDID: extracted mel run() (kant inline) bech TTSPipeline ykoun consistent
+        m3a l'interface load/split/silver/gold (kifma STTPipeline.split()).
+        """
         val_size = self.dataset_config.get("val_size", 300)
+        splits = dataset["train"].train_test_split(test_size=val_size, seed=42)
+        return {"train": splits["train"], "val": splits["test"], "test": dataset.get("test")}
+
+    def run(self):
+        """
+        Orchestrateur — appelle load()/split()/silver()/gold() dans l'ordre.
+        JDID: gardé exprès bech app.py's process_tts_pipeline() (elli yeb3ath
+        ken un appel pipeline.run()) ma yeb9ach besoin AY taghyir après le
+        refactor BasePipeline.
+        """
+        raw_data = self.load()
+        splits = self.split(raw_data)
+
+        train_silver = self.silver(splits["train"])
+        train_quality_report = self.quality_report
+
+        val_silver = self.silver(splits["val"])
+        val_quality_report = self.quality_report
         
-        splits = raw_data["train"].train_test_split(test_size=val_size, seed=42)
-        
-        train_silver = self.process_silver(splits["train"])
-        val_silver = self.process_silver(splits["test"])
-        
-        train_gold = self.process_gold(train_silver)
-        val_gold = self.process_gold(val_silver)
+        train_gold = self.gold(train_silver)
+        val_gold = self.gold(val_silver)
         
         return {
             "raw": raw_data,
             "silver": {"train": train_silver, "val": val_silver},
             "gold": {"train": train_gold, "val": val_gold},
-            "cols": {"text": self.col_text, "audio": self.col_audio}
+            "cols": {"text": self.col_text, "audio": self.col_audio},
+            "quality_report": {"train": train_quality_report, "val": val_quality_report}
         }

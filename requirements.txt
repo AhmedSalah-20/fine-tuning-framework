@@ -21,3 +21,5 @@ soundfile==0.12.1
 
 python-multipart==0.0.6
 setuptools<82
+
+ftfy==6.3.1

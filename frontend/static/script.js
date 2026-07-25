@@ -8,19 +8,28 @@ const PIPELINE_SCHEMA = {
             { key: "train_split", label: "Train Split", type: "text", default: "train", group: "Splits" },
             { key: "test_split", label: "Test Split", type: "text", default: "test", group: "Splits" },
             { key: "val_size", label: "Validation Size", type: "number", default: 300, group: "Splits" },
+            { key: "max_samples", label: "Max Samples (debug limit)", type: "number", default: null, group: "Splits" },
 
             { key: "audio_column", label: "Audio Column", type: "text", default: "audio", group: "Columns" },
             { key: "text_column", label: "Text Column", type: "text", default: "transcript", group: "Columns" },
 
             { key: "min_duration", label: "Min Duration (s)", type: "number", step: "0.1", default: 1.0, group: "Filtering" },
             { key: "max_duration", label: "Max Duration (s)", type: "number", step: "0.1", default: 20.0, group: "Filtering" },
+            { key: "min_words_per_second", label: "Min Words/Second", type: "number", step: "0.1", default: 0.3, group: "Filtering" },
+            { key: "max_words_per_second", label: "Max Words/Second", type: "number", step: "0.1", default: 8.0, group: "Filtering" },
+            { key: "clipping_threshold", label: "Clipping Threshold", type: "number", step: "0.01", default: 0.99, group: "Filtering" },
+            { key: "clipping_ratio_limit", label: "Clipping Ratio Limit", type: "number", step: "0.01", default: 0.01, group: "Filtering" },
 
             { key: "lowercase", label: "Lowercase Text", type: "boolean", default: true, group: "Text Cleaning" },
             { key: "remove_punctuation", label: "Remove Punctuation", type: "boolean", default: true, group: "Text Cleaning" },
             { key: "clean_regex", label: "Clean Regex", type: "text", default: '[,\\?\\.\\!\\-\\;\\:\\"\\%""]', group: "Text Cleaning", fullWidth: true },
+            { key: "fix_encoding", label: "Fix Encoding (ftfy)", type: "boolean", default: true, group: "Text Cleaning" },
+
+            { key: "deduplicate", label: "Deduplicate (audio hash)", type: "boolean", default: true, group: "Filtering" },
 
             { key: "streaming", label: "Streaming Mode", type: "boolean", default: false, group: "Audio Setup" },
             { key: "sampling_rate", label: "Sampling Rate (Hz)", type: "number", default: 16000, group: "Audio Setup" },
+            { key: "audio_base_dir", label: "Audio Base Directory (local sources)", type: "text", default: "", group: "Audio Setup", fullWidth: true },
         ],
         model: [
             { key: "model_id", label: "Model ID", type: "text", default: "openai/whisper-small" },
@@ -35,14 +44,20 @@ const PIPELINE_SCHEMA = {
         dataset: [
             { key: "train_split", label: "Train Split", type: "text", default: "train", group: "Splits" },
             { key: "val_size", label: "Validation Size", type: "number", default: 300, group: "Splits" },
+            { key: "max_samples", label: "Max Samples (debug limit)", type: "number", default: null, group: "Splits" },
 
             { key: "audio_column", label: "Audio Column", type: "text", default: "audio", group: "Columns" },
-            { key: "text_column", label: "Text Column", type: "text", default: "sentence", group: "Columns" },
+            { key: "text_column", label: "Text Column", type: "text", default: "tgt_text_without_diacritization", group: "Columns" },
 
             { key: "target_sample_rate", label: "Target Sample Rate (Hz)", type: "number", default: 22050, group: "Audio Setup" },
+            { key: "audio_base_dir", label: "Audio Base Directory (local sources)", type: "text", default: "", group: "Audio Setup", fullWidth: true },
 
             { key: "min_duration", label: "Min Duration (s)", type: "number", step: "0.1", default: 1.0, group: "Filtering" },
             { key: "max_duration", label: "Max Duration (s)", type: "number", step: "0.1", default: 20.0, group: "Filtering" },
+            { key: "deduplicate", label: "Deduplicate (audio hash)", type: "boolean", default: true, group: "Filtering" },
+
+            { key: "clean_text", label: "Clean Text (whitespace, keeps punctuation)", type: "boolean", default: true, group: "Text Cleaning" },
+            { key: "fix_encoding", label: "Fix Encoding (ftfy)", type: "boolean", default: true, group: "Text Cleaning" },
         ],
         model: [
             { key: "model_id", label: "Model ID", type: "text", default: "facebook/mms-tts-ara" },
@@ -57,12 +72,19 @@ const PIPELINE_SCHEMA = {
             { key: "train_split", label: "Train Split", type: "text", default: "train", group: "Splits" },
             { key: "test_split", label: "Test Split", type: "text", default: "test", group: "Splits" },
             { key: "val_size", label: "Validation Size", type: "number", default: 300, group: "Splits" },
+            { key: "max_samples", label: "Max Samples (debug limit)", type: "number", default: null, group: "Splits" },
 
             { key: "format_style", label: "Format Style", type: "text", default: "chatml", group: "Formatting" },
             { key: "max_seq_length", label: "Max Sequence Length", type: "number", default: 2048, group: "Formatting" },
 
             { key: "remove_extra_spaces", label: "Remove Extra Spaces", type: "boolean", default: true, group: "Text Cleaning" },
             { key: "lowercase", label: "Lowercase Text", type: "boolean", default: false, group: "Text Cleaning" },
+            { key: "fix_encoding", label: "Fix Encoding (ftfy)", type: "boolean", default: true, group: "Text Cleaning" },
+
+            { key: "min_response_words", label: "Min Response Words", type: "number", default: 2, group: "Quality Filtering" },
+            { key: "max_words_without_punctuation", label: "Max Words w/o Punctuation", type: "number", default: 150, group: "Quality Filtering" },
+            { key: "min_unique_word_ratio", label: "Min Unique Word Ratio", type: "number", step: "0.05", default: 0.3, group: "Quality Filtering" },
+            { key: "deduplicate", label: "Deduplicate (exact prompt+response)", type: "boolean", default: true, group: "Quality Filtering" },
         ],
         model: [
             { key: "model_id", label: "Model ID", type: "text", default: "Qwen/Qwen2-7B-Instruct" },

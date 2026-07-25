@@ -20,6 +20,24 @@ dataset:
   remove_extra_spaces: true
   lowercase: false
 
+  # JDID: Quality filtering (Silver layer) — heuristiques bech tna7i les exemples
+  # farghin/répétitifs/dupliqués avant el training (voir aussi §"anomaly detection")
+  min_response_words: 2
+  max_words_without_punctuation: 150
+  min_unique_word_ratio: 0.3
+
+  # JDID (Point 4): fix_encoding — corrige le mojibake (ftfy) sur prompt/response
+  # avant qu'ils n'atteignent le Gold layer. besoin: pip install ftfy
+  fix_encoding: true
+
+  # JDID (Point 3): deduplicate — hash exact(prompt+response), tna7i les exemples
+  # mkarrarin identiquement (important bech l'LLM ma yaamelch overfitting/mémorisation)
+  deduplicate: true
+
+  # JDID: max_samples (debug limit, §6 roadmap item 5) — null par défaut = traite
+  # tout le dataset. 7ot un nombre (ex: 200) lel tests locaux rapides.
+  max_samples: null
+
 model:
   model_id: "Qwen/Qwen2-7B-Instruct"     # Excellent choix (Rapide w fih context kbir)
   # model_id: "meta-llama/Meta-Llama-3-8B-Instruct" # Alternative

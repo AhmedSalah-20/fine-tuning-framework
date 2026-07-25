@@ -1,8 +1,11 @@
 import re
+import hashlib
+import numpy as np
 from datasets import load_dataset, Audio
 from transformers import WhisperProcessor
 from src.base.base_pipeline import BasePipeline
-from src.base.data_sources import load_by_source
+from src.base.data_sources import load_by_source, resolve_audio_column
+from src.base.text_utils import fix_encoding
 
 class STTPipeline(BasePipeline):
     def __init__(self, config):
@@ -23,17 +26,58 @@ class STTPipeline(BasePipeline):
         streaming = dataset_config.get("streaming", False)
         train_split = dataset_config.get("train_split", "train")
         test_split = dataset_config.get("test_split", "test")
+        audio_col = dataset_config.get("audio_column", "audio")
+        text_col = dataset_config.get("text_column")
+        base_dir = dataset_config.get("audio_base_dir")
+        sampling_rate = dataset_config.get("sampling_rate", 16000)
+        max_samples = dataset_config.get("max_samples")
 
         print(f"📥 Loading dataset from {source.upper()}: {path}")
+        if max_samples:
+            print(f"🔢 max_samples={max_samples} — debug limit active, only a slice will be processed")
 
         try:
             # JDID: l'logique mel source (huggingface/jsonl/csv/parquet/audio_folder)
             # tawa f'src/base/data_sources.py, mcharkin biha m3a LLM w TTS (§4.2)
-            return load_by_source(source, path, train_split=train_split,
-                                   test_split=test_split, streaming=streaming)
+            raw = load_by_source(source, path, train_split=train_split,
+                                  test_split=test_split, streaming=streaming,
+                                  max_samples=max_samples)
         except Exception as e:
             print(f"❌ Error loading dataset: {e}")
             raise e
+
+        train, test = raw["train"], raw.get("test")
+
+        # JDID (Point 2 généralisé): valider que les colonnes configurées existent
+        # VRAIMENT dans ce qui vient d'être chargé — surtout utile ken source =
+        # "audio_folder" w metadata mal formée (déjà bloquée plus tôt par
+        # _validate_audio_folder_metadata), wela ken text_column ghalet tap9a.
+        if hasattr(train, "column_names"):
+            if text_col and text_col not in train.column_names:
+                raise ValueError(
+                    f"Configured text_column '{text_col}' not found in the loaded dataset. "
+                    f"Available columns: {train.column_names}. If you used 'Local Audio "
+                    f"Folder' source, check your metadata.csv/jsonl column names."
+                )
+            if audio_col not in train.column_names:
+                raise ValueError(
+                    f"Configured audio_column '{audio_col}' not found in the loaded dataset. "
+                    f"Available columns: {train.column_names}."
+                )
+
+        # JDID (Point 1): résoudre les bare filenames PUIS caster en Audio ICI,
+        # mahich f'gold() — Silver besoin l'audio déjà décodable bech t7seb
+        # duration/clipping. Qbal, hetha kan yekhdem ken b'hasard (linagora déjà
+        # fih colonne Audio native mel HF schema) — CSV/JSONL locales ma kanou
+        # ynajmouch. Streaming mode: skip, mahich supporté (IterableDataset).
+        if not streaming:
+            train = resolve_audio_column(train, audio_col, source, path, base_dir=base_dir)
+            train = train.cast_column(audio_col, Audio(sampling_rate=sampling_rate))
+            if test is not None:
+                test = resolve_audio_column(test, audio_col, source, path, base_dir=base_dir)
+                test = test.cast_column(audio_col, Audio(sampling_rate=sampling_rate))
+
+        return {"train": train, "test": test}
 
     def split(self, dataset):
         val_size = self.config["dataset"].get("val_size", 200)
@@ -61,16 +105,29 @@ class STTPipeline(BasePipeline):
         
         remove_punct = cfg.get("remove_punctuation", True)
         lower_case = cfg.get("lowercase", True)
+        fix_enc = cfg.get("fix_encoding", True)
+        deduplicate = cfg.get("deduplicate", True)
         
         # 1. نجبدو الـ Min والـ Max من الـ Config اللي بعثها الـ UI
         min_dur = float(cfg.get("min_duration", 1.0))
         max_dur = float(cfg.get("max_duration", 20.0))
 
+        # JDID: alignment sanity check (mots/seconde) w clipping detection —
+        # heuristiques رخآص, ma yeb9uch besoin new dependencies.
+        min_wps = float(cfg.get("min_words_per_second", 0.3))
+        max_wps = float(cfg.get("max_words_per_second", 8.0))
+        clip_threshold = float(cfg.get("clipping_threshold", 0.99))
+        clip_ratio_limit = float(cfg.get("clipping_ratio_limit", 0.01))
+
         # 2. تنظيف النص (نخليوها Batched باش تخدم فيسع)
+        # JDID (Point 4): fix_encoding() qbal remove_punct/lowercase — el mojibake
+        # lezem yet7all qbal ma na7iw ponctuation, wa9tha el regex ynajem ye5dem sa7i7.
         def _clean_text_batch(batch):
             cleaned = []
             for text in batch[text_col]:
                 val = str(text) if text is not None else ""
+                if fix_enc:
+                    val = fix_encoding(val)
                 if remove_punct:
                     val = re.sub(r'[,\?\.\!\-\;\:\"\%“”،؟؛]', '', val)
                 if lower_case:
@@ -86,27 +143,64 @@ class STTPipeline(BasePipeline):
         # JDID: dataset 7a9i9i (mahich kif linagora, elli déjà propre) ynajem yfih
         # fichiers corrompus/illisibles. Qbal, ken wa7ed fichier ma yeftahch, .filter()
         # kant tcrashi el pipeline el kemla. Tawa nes9touh w nkomplaw, mahich nwa96fou.
-        skipped = {"count": 0}
+        report = {"corrupted": 0, "empty_text": 0, "bad_duration": 0, "misaligned": 0,
+                  "clipped": 0, "duplicate_audio": 0}
+        seen_audio_hashes = set()
 
+        # NOTE (Point 3): dedup 3la HASH DE L'AUDIO, mahich 3la text. Ken n-dedup-iw
+        # 3la text kif kif, exemples b'nafs transcript ama b'speakers/enregistrements
+        # mokhtalfin (chay normal w mrigoub f'STT) yetnahaw bel ghalat — audio hash
+        # ykhalli ken el VRAI nafs recording mkarrar (byte-for-byte) elli yetnaha.
         def _filter_valid(ex):
             try:
                 # الشرط الأول: النص ميكونش فارغ
-                text_valid = bool(ex[text_col] and len(str(ex[text_col]).strip()) > 0)
+                text = str(ex[text_col]) if ex[text_col] else ""
+                if not text.strip():
+                    report["empty_text"] += 1
+                    return False
 
                 # الشرط الثاني: طول الصوت بالثواني
                 audio = ex[audio_col]
-                duration = len(audio["array"]) / audio["sampling_rate"]
-                dur_valid = (min_dur <= duration <= max_dur)
+                arr = audio["array"]
+                duration = len(arr) / audio["sampling_rate"]
+                if not (min_dur <= duration <= max_dur):
+                    report["bad_duration"] += 1
+                    return False
 
-                return text_valid and dur_valid
-            except Exception as e:
-                skipped["count"] += 1
+                # JDID: alignment — ken l'nombre de mots/seconde absurde (ex: 20
+                # mots f'2 secondes, wela 1 mot f'15 secondes), fama désalignement
+                # transcript/audio, mahich just "long or short".
+                wps = len(text.split()) / duration if duration > 0 else 0
+                if not (min_wps <= wps <= max_wps):
+                    report["misaligned"] += 1
+                    return False
+
+                # JDID: clipping — ken proportion kbira mel samples wselou l'amplitude
+                # maximale (saturation), l'audio mqass w ma ynajemch yet3allem menou sa7i7.
+                arr_np = np.asarray(arr)
+                clipped_ratio = np.mean(np.abs(arr_np) >= clip_threshold) if len(arr_np) else 0
+                if clipped_ratio > clip_ratio_limit:
+                    report["clipped"] += 1
+                    return False
+
+                if deduplicate:
+                    audio_hash = hashlib.md5(arr_np.tobytes()).hexdigest()
+                    if audio_hash in seen_audio_hashes:
+                        report["duplicate_audio"] += 1
+                        return False
+                    seen_audio_hashes.add(audio_hash)
+
+                return True
+            except Exception:
+                report["corrupted"] += 1
                 return False
 
-        print(f"⏳ Filtering: Duration [{min_dur}s - {max_dur}s] and Empty Text...")
+        print(f"⏳ Filtering: Duration [{min_dur}s - {max_dur}s], alignment, clipping, duplicates, empty text...")
         dataset = dataset.filter(_filter_valid)
-        if skipped["count"] > 0:
-            print(f"⚠️ Skipped {skipped['count']} row(s) with corrupted/unreadable audio or unexpected format")
+        self.quality_report = report
+        dropped = sum(report.values())
+        if dropped:
+            print(f"⚠️ Silver filtering dropped {dropped} row(s): {report}")
 
         return dataset
 
@@ -118,8 +212,11 @@ class STTPipeline(BasePipeline):
         audio_col = cfg.get("audio_column", "audio")
         text_col = cfg.get("text_column", "transcript")
         
-        # 1. Resampling 16kHz
-        dataset = dataset.cast_column(audio_col, Audio(sampling_rate=16000))
+        # 1. Resampling — déjà casté dans load() pour le cas non-streaming (Silver en
+        # a besoin), ce re-cast ici est un no-op idempotent dans ce cas; c'est le seul
+        # cast pour le cas streaming, qui saute cette étape dans load().
+        sampling_rate = cfg.get("sampling_rate", 16000)
+        dataset = dataset.cast_column(audio_col, Audio(sampling_rate=sampling_rate))
         
         def _prepare_dataset(batch):
             audio = batch[audio_col]

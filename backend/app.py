@@ -444,7 +444,8 @@ def process_llm_pipeline(request: PipelineRequest):
             },
             "samples": samples,
             "run_id": run_id,
-            "gold_paths": gold_paths
+            "gold_paths": gold_paths,
+            "quality_report": results.get("quality_report", {})
         }
     except Exception as e:
         logger.error(f"❌ LLM Pipeline error: {e}")
@@ -479,7 +480,11 @@ def process_stt_pipeline(request: PipelineRequest):
         splits = pipeline.split(raw_dataset)
         
         train_silver = pipeline.silver(splits["train"])
+        train_quality_report = pipeline.quality_report
+
         val_silver = pipeline.silver(splits["val"])
+        val_quality_report = pipeline.quality_report
+
         train_gold = pipeline.gold(train_silver)
         val_gold = pipeline.gold(val_silver)
 
@@ -534,7 +539,8 @@ def process_stt_pipeline(request: PipelineRequest):
             },
             "samples": samples_data,
             "run_id": run_id,
-            "gold_paths": gold_paths
+            "gold_paths": gold_paths,
+            "quality_report": {"train": train_quality_report, "val": val_quality_report}
         }
     except Exception as e:
         logger.error(f"❌ STT Pipeline error: {e}")
@@ -618,7 +624,8 @@ def process_tts_pipeline(request: PipelineRequest):
             },
             "samples": samples_data,
             "run_id": run_id,
-            "gold_paths": gold_paths
+            "gold_paths": gold_paths,
+            "quality_report": results.get("quality_report", {})
         }
     except Exception as e:
         logger.error(f"❌ TTS Pipeline error: {e}")

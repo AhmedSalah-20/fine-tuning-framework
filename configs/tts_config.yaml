@@ -1,30 +1,141 @@
 dataset:
-  # Fallback dataset ken ma t7at chay fel frontend (ex: common voice wala dataset ooredoo)
-  huggingface: "mozilla-foundation/common_voice_13_0" 
+  huggingface: "linagora/linto-dataset-audio-ar-tn"  
+  # Dataset splits
   train_split: "train"
-  val_size: 300
-  
-  # L'Pipeline bch ydetectihom wa7dou, ama nkhaliwhom kima configuration par defaut
+  test_split: "test"
+   # Columns names
   audio_column: "audio"
-  text_column: "sentence"
-  
-  # Formatting (mtaa l'audio)
-  target_sample_rate: 22050     # Standard lel TTS (VITS / FastSpeech)
-
-  # JDID: duration filtering (Silver layer) — STT 3andou hethi mel bidaya, TTS
-  # ma3andouch, tawa mowa7ad. Clips barra had el range yetfiltrew.
+  text_column: "transcript"
+  # Duration filtering
   min_duration: 1.0
   max_duration: 20.0
 
+  # JDID: audio_base_dir (Point 1) — ken testa3mel source local (jsonl/csv/parquet)
+  # w l'audio column feha ken sma el fichier ("0001.wav") mahich chemin kmel,
+  # 7ot houni el dossier local elli fih el fichiers .wav el 7a9i9iyin.
+  audio_base_dir: null
+
+  # JDID: alignment sanity check w clipping detection (Silver layer)
+  min_words_per_second: 0.3
+  max_words_per_second: 8.0
+  clipping_threshold: 0.99
+  clipping_ratio_limit: 0.01
+# Text cleaning
+  lowercase: true
+  remove_punctuation: true
+  clean_regex: '[,\?\.\!\-\;\:\"\%“”]'
+
+  # JDID (Point 4): fix_encoding — corrige le mojibake (ftfy) sur le texte AVANT
+  # remove_punctuation/lowercase. besoin: pip install ftfy
+  fix_encoding: true
+
+  # JDID (Point 3): deduplicate — hash sur le CONTENU AUDIO (mahich le texte —
+  # texte identique avec speakers/enregistrements différents est une diversité
+  # normale, mahich un doublon). Ken l'audio byte-for-byte identique, yetnaha.
+  deduplicate: true
+
+  # JDID: max_samples (debug limit, §6 roadmap item 5) — null par défaut = traite
+  # tout le dataset. 7ot un nombre (ex: 200) lel tests locaux rapides — genuinely
+  # worth using: linto-dataset-audio-ar-tn a déjà déclenché un download ~30min
+  # une fois quand testé sans limite.
+  max_samples: null
+
+  # Validation split
+  val_size: 300
+  streaming: False   
+  sampling_rate: 16000        
+
+  
 model:
-  model_id: "facebook/mms-tts-ara"  # Modele behi lel 3arbi
-  task: "text-to-speech"
-  use_flash_attention_2: false
+  model_id: "openai/whisper-small"
+  language: "ar"
+  task: "transcribe"
+  max_label_length: 448
+
+# =========================
+# LoRA / QLoRA CONFIG
+# =========================
+
+peft:
+
+  use_lora: true
+
+  lora_r: 8
+
+  lora_alpha: 16
+
+  lora_dropout: 0.05
+
+
+  target_modules:
+
+    - q_proj
+    - v_proj
+
+
+
+  use_4bit: true
+
+
+
+# =========================
+# TRAINING CONFIG
+# =========================
+
 
 training:
-  output_dir: "./outputs/tts_tunisian"
-  num_train_epochs: 100
-  learning_rate: 0.0002
-  per_device_train_batch_size: 16
+
+
+  output_dir: "./outputs/whisper-ar"
+
+
+  num_train_epochs: 3
+
+
+  per_device_train_batch_size: 2
+
+
+  per_device_eval_batch_size: 2
+
+
+  gradient_accumulation_steps: 8
+
+
+
+  learning_rate: 0.00001
+
+
+  warmup_steps: 100
+
+
+
+  fp16: true
+
+
+
+  evaluation_strategy: "steps"
+
+
+  eval_steps: 500
+
+
   save_steps: 500
-  logging_steps: 100
+
+
+  logging_steps: 50
+
+
+
+  save_total_limit: 2
+
+
+
+  load_best_model_at_end: true
+
+
+
+  metric_for_best_model: "wer"
+
+
+
+  greater_is_better: false

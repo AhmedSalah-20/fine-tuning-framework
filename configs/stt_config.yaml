@@ -1,4 +1,3 @@
-
 dataset:
   huggingface: "linagora/linto-dataset-audio-ar-tn"  
   # Dataset splits
@@ -10,10 +9,37 @@ dataset:
   # Duration filtering
   min_duration: 1.0
   max_duration: 20.0
+
+  # JDID: audio_base_dir (Point 1) — ken testa3mel source local (jsonl/csv/parquet)
+  # w l'audio column feha ken sma el fichier ("0001.wav") mahich chemin kmel,
+  # 7ot houni el dossier local elli fih el fichiers .wav el 7a9i9iyin.
+  audio_base_dir: null
+
+  # JDID: alignment sanity check w clipping detection (Silver layer)
+  min_words_per_second: 0.3
+  max_words_per_second: 8.0
+  clipping_threshold: 0.99
+  clipping_ratio_limit: 0.01
 # Text cleaning
   lowercase: true
   remove_punctuation: true
   clean_regex: '[,\?\.\!\-\;\:\"\%“”]'
+
+  # JDID (Point 4): fix_encoding — corrige le mojibake (ftfy) sur le texte AVANT
+  # remove_punctuation/lowercase. besoin: pip install ftfy
+  fix_encoding: true
+
+  # JDID (Point 3): deduplicate — hash sur le CONTENU AUDIO (mahich le texte —
+  # texte identique avec speakers/enregistrements différents est une diversité
+  # normale, mahich un doublon). Ken l'audio byte-for-byte identique, yetnaha.
+  deduplicate: true
+
+  # JDID: max_samples (debug limit, §6 roadmap item 5) — null par défaut = traite
+  # tout le dataset. 7ot un nombre (ex: 200) lel tests locaux rapides — genuinely
+  # worth using: linto-dataset-audio-ar-tn a déjà déclenché un download ~30min
+  # une fois quand testé sans limite.
+  max_samples: null
+
   # Validation split
   val_size: 300
   streaming: False   
@@ -113,4 +139,3 @@ training:
 
 
   greater_is_better: false
-

@@ -1,17 +1,36 @@
+import re
+import hashlib
 import yaml
+from src.base.base_pipeline import BasePipeline
 from src.base.data_sources import load_by_source
+from src.base.text_utils import fix_encoding
 
-class LLMPipeline:
+class LLMPipeline(BasePipeline):
+    """
+    JDID (stretch goal §6/§4.7): tawa LLMPipeline y'extendi BasePipeline sa7i7,
+    kifma STTPipeline déjà ta3mel. Interface publique (constructeur, run()) baqya
+    identique bech app.py ma yeb9ach besoin ay taghyir — bark el internal method
+    names tbadlou (load_data->load, process_silver->silver, process_gold->gold)
+    bech ykounou consistent m3a STTPipeline w m3a l'ABC (load/split/silver/gold).
+
+    NOTE (transparence): base_pipeline.py mahouch mbaeath liya direct — hetha
+    l'refactor mbni 3la l'interface documented fi CLAUDE.md w 3la kifeh
+    STTPipeline déjà yesta3milha b'najah (super().__init__(config) yesta na
+    self.config). Ken BasePipeline.__init__() ya3mel 7aja okhra barra men
+    hetha, khabbarni w n'adjustiw.
+    """
     def __init__(self, config_path="configs/llm_config.yaml", advanced_config=None):
         print(f"⚙️ Initializing LLM Pipeline from {config_path}")
         with open(config_path, "r", encoding="utf-8") as f:
-            self.config = yaml.safe_load(f)
+            config = yaml.safe_load(f)
 
         if advanced_config:
             adv_dataset = advanced_config.get("dataset", {})
             adv_model = advanced_config.get("model", {})
-            self.config.setdefault("dataset", {}).update(adv_dataset)
-            self.config.setdefault("model", {}).update(adv_model)
+            config.setdefault("dataset", {}).update(adv_dataset)
+            config.setdefault("model", {}).update(adv_model)
+
+        super().__init__(config)
         self.dataset_config = self.config.get("dataset", {})
 
     def detect_format(self, columns):
@@ -39,17 +58,28 @@ class LLMPipeline:
         
         print(f"🔍 Auto-detected Dataset Format: {self.format_type.upper()}")
 
-    def load_data(self, dataset_path=None):
+    def load(self, dataset_path=None):
         # JDID: naqraw "source" mel config (huggingface/jsonl/csv/parquet) bech
         # ma nel9awech nheklou n7awlou ndecodiw JSONL kima huggingface repo id (§4.2)
+        # JDID (renamed mel load_data() bech ykoun consistent m3a BasePipeline/STT)
         source = self.dataset_config.get("source", "huggingface")
-        path = dataset_path or self.dataset_config.get("huggingface") or self.dataset_config.get("path")
+        # JDID (BasePipeline refactor fix): "path" (override explicite, config-injected
+        # OU passé en argument) DOIT gagner sur "huggingface" (fallback statique du yaml)
+        # — l'ordre était inversé, ça ne cassait jamais app.py (qui passe toujours
+        # dataset_path en argument explicite via run()) mais cassait silencieusement
+        # process_full() (l'entrée générique héritée de BasePipeline, qui appelle
+        # self.load() SANS argument — voir vérification ci-dessous).
+        path = dataset_path or self.dataset_config.get("path") or self.dataset_config.get("huggingface")
+        max_samples = self.dataset_config.get("max_samples")
         print(f"📥 Loading LLM dataset from {source.upper()}: {path}")
+        if max_samples:
+            print(f"🔢 max_samples={max_samples} — debug limit active, only a slice will be processed")
 
         train_split = self.dataset_config.get("train_split", "train")
         test_split = self.dataset_config.get("test_split", "test")
 
-        raw = load_by_source(source, path, train_split=train_split, test_split=test_split)
+        raw = load_by_source(source, path, train_split=train_split, test_split=test_split,
+                              max_samples=max_samples)
         ds_train, ds_test = raw["train"], raw["test"]
 
         # Ndetectiw l'format mel colonnes mtaa Train
@@ -60,26 +90,33 @@ class LLMPipeline:
     def extract_messages(self, example):
         """
         Renvoie une liste normalisée [{"role": ..., "content": ...}, ...] mahma
-        ken self.format_type. C'est la base commune pour process_silver() (filtrage)
-        w process_gold() (ChatML complet, multi-tour, avec system prompt inclus).
+        ken self.format_type. C'est la base commune pour silver() (filtrage)
+        w gold() (ChatML complet, multi-tour, avec system prompt inclus).
 
         JDID: qbal, "openai"/"sharegpt" kanou ye5dou conv[0]=prompt, conv[1]=response
         BEL POSITION mahich BEL ROLE — ken l'conversation fiha "system" f'position 0
         (kima el dataset mte3ek: system → user → assistant), el code kan ya5ou
         system=prompt w user=response, w el assistant answer el 7a9i9i ki etfaseh!
         Tawa na9raw "role" (openai) / "from" (sharegpt) sa7i7, w n support multi-tour.
+
+        JDID (Point 4): fix_encoding() applied houni, mahich f'endroit séparé —
+        kifkif silver() (filtrage) w gold() (ChatML) yesta3mlou hethi el fonction,
+        kolla texte ykharej déjà corrigé mel mojibake.
         """
+        fix_enc = self.dataset_config.get("fix_encoding", True)
+        _clean = (lambda t: fix_encoding(t)) if fix_enc else (lambda t: t)
+
         if self.format_type == "openai":
             conv = example.get(self.col_prompt, [])
             return [
-                {"role": m.get("role", "user"), "content": str(m.get("content", ""))}
+                {"role": m.get("role", "user"), "content": _clean(str(m.get("content", "")))}
                 for m in conv if isinstance(m, dict)
             ]
         elif self.format_type == "sharegpt":
             conv = example.get(self.col_prompt, [])
             role_map = {"human": "user", "gpt": "assistant", "system": "system", "assistant": "assistant"}
             return [
-                {"role": role_map.get(m.get("from", "human"), "user"), "content": str(m.get("value", ""))}
+                {"role": role_map.get(m.get("from", "human"), "user"), "content": _clean(str(m.get("value", "")))}
                 for m in conv if isinstance(m, dict)
             ]
         else:
@@ -89,17 +126,17 @@ class LLMPipeline:
                 prompt = str(prompt) + "\n" + str(example.get("input"))
             response = example.get(self.col_response, "")
             return [
-                {"role": "user", "content": str(prompt)},
-                {"role": "assistant", "content": str(response)},
+                {"role": "user", "content": _clean(str(prompt))},
+                {"role": "assistant", "content": _clean(str(response))},
             ]
 
     def extract_prompt_response(self, example):
         """
         Tkharej l'premier tour User + premier tour Assistant (yesta3melha l'API
         preview houni fi app.py bech tban bubble prompt/response simple, w
-        process_silver() bech tfilter les exemples farghin). Le Gold layer el
-        7a9i9i (process_gold) yesta3mel extract_messages() el kemla — system
-        prompt w kol les tours, mahich ken el premier wa7ed.
+        silver() bech tfilter les exemples farghin). Le Gold layer el 7a9i9i
+        (gold()) yesta3mel extract_messages() el kemla — system prompt w kol
+        les tours, mahich ken el premier wa7ed.
         """
         messages = self.extract_messages(example)
         user_msgs = [m["content"] for m in messages if m["role"] == "user"]
@@ -108,16 +145,85 @@ class LLMPipeline:
         response = assistant_msgs[0] if assistant_msgs else ""
         return prompt, response
 
-    def process_silver(self, dataset):
-        print("🧼 Silver layer: Cleaning Text & Filtering empty prompts...")
-        
-        def filter_empty(example):
-            prompt, response = self.extract_prompt_response(example)
-            return bool(prompt and str(prompt).strip() and response and str(response).strip())
-            
-        return dataset.filter(filter_empty)
+    def split(self, dataset):
+        """
+        JDID: extracted mel run() (kant inline) bech LLMPipeline ykoun consistent
+        m3a l'interface load/split/silver/gold (kifma STTPipeline.split()).
+        """
+        val_size = self.dataset_config.get("val_size", 300)
+        splits = dataset["train"].train_test_split(test_size=val_size, seed=42)
+        return {"train": splits["train"], "val": splits["test"], "test": dataset.get("test")}
 
-    def process_gold(self, dataset):
+    def silver(self, dataset):
+        """
+        JDID: renamed mel process_silver(). Qbal, kanet ken tfilter les exemples
+        farghin. Tawa tzid:
+        - length constraints (response qsira barcha)
+        - "wall of text" (response twila barcha bla ponctuation — souvent signe
+          d'un generation artifact mahich réponse naturelle)
+        - repetition heuristic (mots yet3awdou barcha — spam/bot-like pattern)
+        - exact deduplication (nafs l'prompt+response mkarrar, mohem bech l'LLM
+          ma yaamelch mémorisation/overfitting)
+        Kolla catégorie tet3add fi self.quality_report bech el user yeshouf
+        chneya etfaseh w 3lech, mahich ken un count global.
+        """
+        print("🧼 Silver layer: Cleaning Text & Filtering empty/low-quality prompts...")
+
+        cfg = self.dataset_config
+        min_words = int(cfg.get("min_response_words", 2))
+        max_words_no_punct = int(cfg.get("max_words_without_punctuation", 150))
+        min_unique_ratio = float(cfg.get("min_unique_word_ratio", 0.3))
+        deduplicate = cfg.get("deduplicate", True)
+
+        report = {"empty": 0, "too_short": 0, "wall_of_text": 0, "repetitive": 0, "duplicate": 0}
+        seen_hashes = set()
+        sentence_end_re = re.compile(r'[.!?؟۔]')
+
+        # NOTE: dedup ta3tmed 3la seen_hashes partagé bin les appels — hetha ma
+        # yekhdemch sa7i7 ken .filter() yesta3mel num_proc>1 (multiprocessing).
+        # Tawa .filter() séquentiel (default), khaliha hakka ken tzid num_proc.
+        def filter_row(example):
+            prompt, response = self.extract_prompt_response(example)
+            prompt, response = str(prompt).strip(), str(response).strip()
+
+            if not prompt or not response:
+                report["empty"] += 1
+                return False
+
+            words = response.split()
+
+            if len(words) < min_words:
+                report["too_short"] += 1
+                return False
+
+            if len(words) > max_words_no_punct and not sentence_end_re.search(response):
+                report["wall_of_text"] += 1
+                return False
+
+            if len(words) >= 6:
+                unique_ratio = len(set(w.lower() for w in words)) / len(words)
+                if unique_ratio < min_unique_ratio:
+                    report["repetitive"] += 1
+                    return False
+
+            if deduplicate:
+                dedup_key = hashlib.md5((prompt.lower() + "||" + response.lower()).encode("utf-8")).hexdigest()
+                if dedup_key in seen_hashes:
+                    report["duplicate"] += 1
+                    return False
+                seen_hashes.add(dedup_key)
+
+            return True
+
+        result = dataset.filter(filter_row)
+        self.quality_report = report
+        dropped = sum(report.values())
+        if dropped:
+            print(f"⚠️ Silver filtering dropped {dropped} row(s): {report}")
+        return result
+
+    def gold(self, dataset):
+        """JDID: renamed mel process_gold()."""
         print("🏆 Gold layer: Formatting to ChatML...")
         
         def format_chatml(example):
@@ -137,21 +243,27 @@ class LLMPipeline:
         return dataset.map(format_chatml, remove_columns=cols_to_remove)
         
     def run(self, dataset_path=None):
-        raw_data = self.load_data(dataset_path)
-        val_size = self.dataset_config.get("val_size", 300)
+        """
+        Orchestrateur — appelle load()/split()/silver()/gold() dans l'ordre.
+        JDID: gardé (mahich enlevé) exprès bech app.py's process_llm_pipeline()
+        (elli yeb3ath ken un appel pipeline.run(dataset_path=...)) ma yeb9ach
+        besoin AY taghyir après le refactor BasePipeline.
+        """
+        raw_data = self.load(dataset_path)
+        splits = self.split(raw_data)
+
+        train_silver = self.silver(splits["train"])
+        train_quality_report = self.quality_report
+
+        val_silver = self.silver(splits["val"])
+        val_quality_report = self.quality_report
         
-        splits = raw_data["train"].train_test_split(test_size=val_size, seed=42)
-        train_data = splits["train"]
-        val_data = splits["test"]
-        
-        train_silver = self.process_silver(train_data)
-        val_silver = self.process_silver(val_data)
-        
-        train_gold = self.process_gold(train_silver)
-        val_gold = self.process_gold(val_silver)
+        train_gold = self.gold(train_silver)
+        val_gold = self.gold(val_silver)
         
         return {
             "raw": {"train": raw_data["train"], "test": raw_data["test"]},
             "silver": {"train": train_silver, "val": val_silver},
-            "gold": {"train": train_gold, "val": val_gold}
+            "gold": {"train": train_gold, "val": val_gold},
+            "quality_report": {"train": train_quality_report, "val": val_quality_report}
         }
