@@ -88,3 +88,9 @@ training:
   load_best_model_at_end: true
   metric_for_best_model: "eval_loss"
   greater_is_better: false
+
+  # JDID (Phase 2): gradient_checkpointing — un des 3 toggles "Memory &
+  # Optimization" mtaa l'onglet LoRA & Quantization (4-bit / gradient
+  # checkpointing / flash-attn). Avant, llm_trainer.py kant tabet True
+  # unconditionally fi TrainingArguments — tawa configurable min houni.
+  gradient_checkpointing: true

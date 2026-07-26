@@ -1,141 +1,116 @@
+# ⚠️ CORRIGÉ (Phase 2): le fichier tts_config.yaml qui circulait était en fait
+# une copie conforme de stt_config.yaml (même dataset.huggingface, même
+# model_id whisper-small, même text_column "transcript") — probablement le
+# mauvais fichier uploadé par erreur. Ce fichier reconstruit les VRAIES
+# valeurs confirmées : CLAUDE.md §7.3 (Elyadata/TunArTTS, tgt_text_without_diacritization,
+# confirmé "working end-to-end" 2026-07-24/25) + script.js's PIPELINE_SCHEMA.tts
+# (déjà correct côté frontend — audio_column, text_column, target_sample_rate,
+# model_id, task, clean_text/fix_encoding/deduplicate defaults, tous vérifiés
+# directement dans le fichier réel, pas de mémoire).
+
 dataset:
-  huggingface: "linagora/linto-dataset-audio-ar-tn"  
-  # Dataset splits
+  huggingface: "Elyadata/TunArTTS"
+
   train_split: "train"
   test_split: "test"
-   # Columns names
+  val_size: 300
+
+  # Colonnes confirmées (CLAUDE.md §7.3): le corpus est manuellement
+  # diacritisé — tgt_text_without_diacritization est la version SANS
+  # diacritiques (target actuel). tgt_text (AVEC diacritiques) est
+  # probablement une meilleure cible pour la prononciation Darija correcte
+  # mais reste à tester (§4.8, pas encore changé).
   audio_column: "audio"
-  text_column: "transcript"
-  # Duration filtering
+  text_column: "tgt_text_without_diacritization"
+
+  target_sample_rate: 22050
+  # ken l'audio column feha ken sma el fichier ("21117.wav") mahich chemin
+  # kmel, 7ot houni el dossier local elli fih el fichiers .wav el 7a9i9iyin
+  # (source local jsonl/csv/parquet barka — source huggingface tel Elyadata/TunArTTS
+  # tetres resolve automatiquement via resolve_audio_column()'s HF-snapshot logic).
+  audio_base_dir: null
+
   min_duration: 1.0
   max_duration: 20.0
 
-  # JDID: audio_base_dir (Point 1) — ken testa3mel source local (jsonl/csv/parquet)
-  # w l'audio column feha ken sma el fichier ("0001.wav") mahich chemin kmel,
-  # 7ot houni el dossier local elli fih el fichiers .wav el 7a9i9iyin.
-  audio_base_dir: null
-
-  # JDID: alignment sanity check w clipping detection (Silver layer)
-  min_words_per_second: 0.3
-  max_words_per_second: 8.0
-  clipping_threshold: 0.99
-  clipping_ratio_limit: 0.01
-# Text cleaning
-  lowercase: true
-  remove_punctuation: true
-  clean_regex: '[,\?\.\!\-\;\:\"\%“”]'
-
-  # JDID (Point 4): fix_encoding — corrige le mojibake (ftfy) sur le texte AVANT
-  # remove_punctuation/lowercase. besoin: pip install ftfy
-  fix_encoding: true
-
-  # JDID (Point 3): deduplicate — hash sur le CONTENU AUDIO (mahich le texte —
-  # texte identique avec speakers/enregistrements différents est une diversité
-  # normale, mahich un doublon). Ken l'audio byte-for-byte identique, yetnaha.
+  # deduplicate: hash sur le CONTENU AUDIO (mahich le texte) — texte
+  # identique + speakers/enregistrements différents = diversité normale.
   deduplicate: true
 
-  # JDID: max_samples (debug limit, §6 roadmap item 5) — null par défaut = traite
-  # tout le dataset. 7ot un nombre (ex: 200) lel tests locaux rapides — genuinely
-  # worth using: linto-dataset-audio-ar-tn a déjà déclenché un download ~30min
-  # une fois quand testé sans limite.
+  # clean_text: whitespace-only, PUNCTUATION PRESERVED — TTS a besoin de la
+  # ponctuation pour la prosodie. Distinct de remove_punctuation (STT), que
+  # TTS n'a délibérément pas (§4.4).
+  clean_text: true
+
+  fix_encoding: true
+
   max_samples: null
 
-  # Validation split
-  val_size: 300
-  streaming: False   
-  sampling_rate: 16000        
-
-  
 model:
-  model_id: "openai/whisper-small"
-  language: "ar"
-  task: "transcribe"
-  max_label_length: 448
+  model_id: "facebook/mms-tts-ara"
+  task: "text-to-speech"
 
-# =========================
-# LoRA / QLoRA CONFIG
-# =========================
+  # JDID (Phase 2): use_flash_attention_2 — script.js's PIPELINE_SCHEMA.tts
+  # prévoyait déjà ce champ (default false) mais il manquait ici sur le
+  # disque. mms-tts-ara (VITS) n'est pas garanti de bénéficier de flash-attn
+  # de la même façon qu'un decoder-only LLM ou Whisper — laissé à false par
+  # défaut, à valider en Phase 5 quand TTSTrainer sera réel.
+  use_flash_attention_2: false
 
+# =========================================================================
+# peft: / training: — AJOUTÉS EN PHASE 2, PAS ENCORE CONSOMMÉS PAR
+# tts_trainer.py.
+#
+# CLAUDE.md §2.3 documentait "peft: (LLM/STT only)" — exact au moment de
+# l'écriture. Ces deux blocs sont ajoutés maintenant pour DEUX raisons :
+#   1. ConfigManager.apply_environment()/.build_quantization_config() (Phase 2,
+#      src/base/config_manager.py) lisent inconditionnellement merged['peft']
+#      et merged['training'] pour LES TROIS pipeline_type ("llm"/"stt"/"tts")
+#      — sans ce bloc, POST /api/training/start/tts crasherait avec un
+#      KeyError('peft') avant même d'arriver à tts_trainer.py.
+#   2. tts_trainer.py CHARGE ACTUELLEMENT UN MODÈLE COQUI TTS (bibliothèque
+#      `TTS`, PAS `transformers`) — "tts_models/en/ljspeech/glow-tts",
+#      hardcodé, anglais, ignore self.config['model']['model_id'] entièrement.
+#      Ce n'est PAS un modèle transformers/peft-compatible : get_peft_model()
+#      ne fonctionnerait pas dessus tel quel. Ces valeurs ci-dessous sont donc
+#      PUREMENT PRÉPARATOIRES pour le jour où TTSTrainer passera à une
+#      architecture HF-native compatible LoRA (ex. VitsModel pour
+#      facebook/mms-tts-ara) — décision Phase 5, PAS prise ici. Ne pas
+#      supposer que ces valeurs ont été validées contre un vrai entraînement TTS.
+# =========================================================================
 peft:
-
   use_lora: true
-
   lora_r: 8
-
   lora_alpha: 16
-
   lora_dropout: 0.05
-
-
   target_modules:
-
     - q_proj
     - v_proj
-
-
-
-  use_4bit: true
-
-
-
-# =========================
-# TRAINING CONFIG
-# =========================
-
+  use_4bit: false
 
 training:
-
-
-  output_dir: "./outputs/whisper-ar"
-
+  output_dir: "./outputs/tts_tunisian"
 
   num_train_epochs: 3
-
-
   per_device_train_batch_size: 2
-
-
   per_device_eval_batch_size: 2
+  gradient_accumulation_steps: 4
 
-
-  gradient_accumulation_steps: 8
-
-
-
-  learning_rate: 0.00001
-
-
+  learning_rate: 0.0001
   warmup_steps: 100
 
-
-
   fp16: true
-
-
+  bf16: false
 
   evaluation_strategy: "steps"
-
-
-  eval_steps: 500
-
-
-  save_steps: 500
-
-
+  eval_steps: 200
+  save_steps: 200
   logging_steps: 50
 
-
-
   save_total_limit: 2
-
-
-
   load_best_model_at_end: true
-
-
-
-  metric_for_best_model: "wer"
-
-
-
+  metric_for_best_model: "eval_loss"
   greater_is_better: false
+
+  # JDID (Phase 2): même toggle que llm_config.yaml / stt_config.yaml.
+  gradient_checkpointing: true

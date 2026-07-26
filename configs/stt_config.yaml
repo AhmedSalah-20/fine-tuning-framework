@@ -52,6 +52,11 @@ model:
   task: "transcribe"
   max_label_length: 448
 
+  # JDID (Phase 2): use_flash_attention_2 — llm_config.yaml déjà fih hethi,
+  # stt_config.yaml kan nas biha. Un des 3 toggles "Memory & Optimization"
+  # mtaa l'onglet LoRA & Quantization.
+  use_flash_attention_2: false
+
 # =========================
 # LoRA / QLoRA CONFIG
 # =========================
@@ -111,6 +116,11 @@ training:
 
   fp16: true
 
+  # JDID (Phase 2): bf16 était absent ici alors qu'il existe déjà dans
+  # llm_config.yaml/tts_config.yaml. Nécessaire pour le sélecteur de précision
+  # unifié (fp16/bf16/fp32) dans l'onglet LoRA & Quantization.
+  bf16: false
+
 
 
   evaluation_strategy: "steps"
@@ -139,3 +149,8 @@ training:
 
 
   greater_is_better: false
+
+
+  # JDID (Phase 2): gradient_checkpointing — wasn't set anywhere before,
+  # Seq2SeqTrainingArguments never received it. Same toggle as llm_config.yaml.
+  gradient_checkpointing: true

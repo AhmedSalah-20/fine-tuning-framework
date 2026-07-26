@@ -1,18 +1,39 @@
 <section id="page-config" class="tab-content">
     <div class="card config-card">
         <h3><i class="fas fa-bolt red-text"></i> Base Model Selection</h3>
-        <p>Foundation model for LoRA adapter injection (LLM, STT, or TTS)</p>
-        <select class="large-select">
-            <option>TinyLlama/TinyLlama-1.1B-Chat-v1.0 (LLM)</option>
-            <option>openai/whisper-small (STT)</option>
-            <option>suno/bark-small (TTS)</option>
-        </select>
-        <div class="model-stats">
-            <div class="m-stat"><span>Parameters</span><strong>1.1B</strong></div>
-            <div class="m-stat"><span>Context</span><strong>2,048 tokens</strong></div>
-            <div class="m-stat"><span>Architecture</span><strong>LlamaForCausalLM</strong></div>
-            <div class="m-stat"><span>Vocab Size</span><strong>32,000</strong></div>
+        <p>Pick the pipeline type and environment first — model + batch-size defaults follow automatically from ENVIRONMENT_PROFILES, still fully editable below.</p>
+
+        <div class="grid-layout-2" style="margin-bottom: 16px;">
+            <div>
+                <label style="font-size:12px; font-weight:600; color:#64748b; display:block; margin-bottom:4px;">Pipeline Type</label>
+                <select id="lora-pipeline-type" class="large-select" onchange="onLoraPipelineTypeChange()">
+                    <option value="llm">LLM</option>
+                    <option value="stt">STT</option>
+                    <option value="tts">TTS</option>
+                </select>
+            </div>
+            <div>
+                <label style="font-size:12px; font-weight:600; color:#64748b; display:block; margin-bottom:4px;">Environment</label>
+                <select id="lora-environment" class="large-select" onchange="onLoraEnvironmentChange()">
+                    <option value="local">Local (weak/no GPU — small model, small batch)</option>
+                    <option value="kaggle">Kaggle (full model, full batch)</option>
+                </select>
+            </div>
         </div>
+
+        <label style="font-size:12px; font-weight:600; color:#64748b; display:block; margin-bottom:4px;">Model ID</label>
+        <input type="text" id="lora-model-id" class="large-select" style="width:100%; box-sizing:border-box;">
+
+        <label style="font-size:12px; font-weight:600; color:#64748b; display:block; margin: 12px 0 4px;">
+            Gold Run ID <span style="font-weight:400; color:#94a3b8;">(scanned from outputs/gold/{pipeline}/ — refreshes when you change Pipeline Type)</span>
+        </label>
+        <select id="lora-run-id" class="large-select" style="width:100%; box-sizing:border-box;"></select>
+    </div>
+
+    <div class="card config-card">
+        <h3><i class="fas fa-magic red-text"></i> Darija Presets</h3>
+        <p>Named starting points from the Phase 2 roadmap — pick one, or edit the fields below directly to go "Custom".</p>
+        <div id="lora-presets" class="modules-tags"><!-- populated by renderLoraPresets() --></div>
     </div>
 
     <div class="grid-layout-2">
@@ -21,28 +42,28 @@
             <div class="number-inputs">
                 <div class="num-group">
                     <label>Rank (r)</label>
-                    <div class="stepper"><button>-</button><input type="text" value="8"><button>+</button></div>
+                    <div class="stepper">
+                        <button type="button" onclick="stepLoraField('lora-rank', -1)">-</button>
+                        <input type="text" id="lora-rank" value="8" oninput="onLoraFieldEdited()">
+                        <button type="button" onclick="stepLoraField('lora-rank', 1)">+</button>
+                    </div>
                 </div>
                 <div class="num-group">
                     <label>Alpha (α)</label>
-                    <div class="stepper"><button>-</button><input type="text" value="16"><button>+</button></div>
+                    <div class="stepper">
+                        <button type="button" onclick="stepLoraField('lora-alpha', -1)">-</button>
+                        <input type="text" id="lora-alpha" value="16" oninput="onLoraFieldEdited()">
+                        <button type="button" onclick="stepLoraField('lora-alpha', 1)">+</button>
+                    </div>
                 </div>
             </div>
             <div class="slider-group">
-                <label>Dropout <span class="red-text">0.05</span></label>
-                <input type="range" min="0" max="100" value="5">
+                <label>Dropout <span class="red-text" id="lora-dropout-label">0.05</span></label>
+                <input type="range" id="lora-dropout" min="0" max="100" value="5" oninput="onLoraDropoutInput(this.value)">
             </div>
             <div class="target-modules">
                 <label>Target Modules</label>
-                <div class="modules-tags">
-                    <span class="tag active">q_proj</span>
-                    <span class="tag active">v_proj</span>
-                    <span class="tag">k_proj</span>
-                    <span class="tag">o_proj</span>
-                    <span class="tag">gate_proj</span>
-                    <span class="tag">up_proj</span>
-                    <span class="tag">down_proj</span>
-                </div>
+                <div class="modules-tags" id="lora-target-modules"><!-- populated by renderLoraTargetModules() --></div>
             </div>
         </div>
 
@@ -50,30 +71,50 @@
             <h3><i class="fas fa-cog red-text"></i> Memory & Optimization</h3>
             <div class="toggle-row">
                 <div>
+                    <strong>Precision</strong>
+                    <p>bf16 recommended on Ampere+ (RTX 30-series or newer); fp16 otherwise; fp32 disables mixed precision</p>
+                </div>
+                <select id="lora-precision" class="large-select" style="width:auto;" onchange="updateLoraSummary()">
+                    <option value="bf16">bf16</option>
+                    <option value="fp16">fp16</option>
+                    <option value="fp32">fp32 (none)</option>
+                </select>
+            </div>
+            <div class="toggle-row">
+                <div>
                     <strong>4-bit Quantization (NF4)</strong>
                     <p>BitsAndBytes QLoRA</p>
                 </div>
-                <label class="switch"><input type="checkbox" checked><span class="slider round"></span></label>
+                <label class="switch"><input type="checkbox" id="lora-use-4bit" checked onchange="updateLoraSummary()"><span class="slider round"></span></label>
             </div>
             <div class="toggle-row">
                 <div>
                     <strong>Gradient Checkpointing</strong>
                     <p>Reduces peak VRAM usage</p>
                 </div>
-                <label class="switch"><input type="checkbox" checked><span class="slider round"></span></label>
+                <label class="switch"><input type="checkbox" id="lora-gradient-checkpointing" checked onchange="updateLoraSummary()"><span class="slider round"></span></label>
             </div>
             <div class="toggle-row">
                 <div>
                     <strong>Flash Attention 2</strong>
                     <p>Faster attention computation</p>
                 </div>
-                <label class="switch"><input type="checkbox" checked><span class="slider round"></span></label>
+                <label class="switch"><input type="checkbox" id="lora-flash-attn" onchange="updateLoraSummary()"><span class="slider round"></span></label>
             </div>
         </div>
     </div>
 
-    <div class="launch-bar">
-        <span class="config-summary">Config: <strong>r=8 · α=16 · 2 modules · 3 epochs · 4-bit NF4</strong></span>
-        <button class="btn-primary launch-btn" onclick="switchTab('training'); startTrainingSim();"><i class="fas fa-rocket"></i> Launch Training Engine</button>
+    <div class="card config-card">
+        <h3><i class="fas fa-stopwatch red-text"></i> Training Hyperparameters</h3>
+        <p>Straight from the <code>training:</code> block — fields differ by pipeline type (LLM uses warmup_ratio + a scheduler; STT/TTS use warmup_steps), rendered from <code>TRAINING_SCHEMA</code> and hydrated from whatever's actually in the yaml (or the environment profile, for batch size / grad-accum). <code>output_dir</code> and <code>evaluation_strategy</code> deliberately left out — not really per-run tunables.</p>
+        <div id="lora-training-fields" style="display:grid; grid-template-columns: repeat(3, 1fr); gap: 14px 20px; margin-top: 8px;">
+            <!-- populated by renderLoraTrainingFields() + hydrateLoraTrainingFields() -->
+        </div>
     </div>
+
+    <div class="launch-bar">
+        <span class="config-summary" id="lora-config-summary">Config: <strong>loading...</strong></span>
+        <button class="btn-primary launch-btn" onclick="launchTraining(event)"><i class="fas fa-rocket"></i> Launch Training Engine</button>
+    </div>
+    <p id="lora-status-text" style="margin-top:8px; font-size:13px;"></p>
 </section>

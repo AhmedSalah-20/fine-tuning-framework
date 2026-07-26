@@ -1,113 +1,132 @@
 # src/trainers/llm_trainer.py
-# ← ADAPTE DE TON FILE EXISTANT!
+#
+# Phase 2 diff against your real uploaded file — the important fix first:
+#
+# YOUR ORIGINAL CODE READ CONFIG KEYS THAT DON'T EXIST IN llm_config.yaml.
+#   self.config['lora']                  -> llm_config.yaml has 'peft', not 'lora'
+#   lora_cfg['r'] / ['alpha'] / ['dropout']  -> yaml has 'lora_r' / 'lora_alpha' / 'lora_dropout'
+#   train_cfg['batch_size']              -> yaml has 'per_device_train_batch_size'
+#   train_cfg['epochs']                  -> yaml has 'num_train_epochs'
+# If LLMTrainer(llm_config) were ever called with the actual yaml-loaded dict
+# (as opposed to a hand-built test dict with different key names), _get_lora_config()
+# would KeyError('lora') the instant train() ran. This is fixed below by reading
+# the real keys, and by moving the construction into BaseTrainer's shared
+# build_lora_config()/build_quantization_config() (also used by STTTrainer now)
+# so this class of bug can't reappear independently in each trainer.
 
 from src.base.base_trainer import BaseTrainer
 import torch
 import os
-from transformers import (
-    AutoModelForCausalLM,
-    AutoTokenizer,
-    TrainingArguments,
-    BitsAndBytesConfig
-)
+from transformers import AutoModelForCausalLM, AutoTokenizer, TrainingArguments
 from trl import SFTTrainer
-from peft import LoraConfig, TaskType
+from peft import TaskType
+
 
 class LLMTrainer(BaseTrainer):
     """Fine-tuning engine pour LLM - hérite de BaseTrainer"""
-    
+
     def __init__(self, config):
         super().__init__(config)
         self.tokenizer = None
-    
+
+    def _lora_task_type(self):
+        return TaskType.CAUSAL_LM
+
     def _setup_environment(self):
         """🔥 Configure l'environnement GPU"""
         os.environ["CUDA_VISIBLE_DEVICES"] = "0"
         os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
         torch.cuda.empty_cache()
         print(f"✅ GPU: {torch.cuda.get_device_name(0) if self.device == 'cuda' else 'CPU'}")
-    
-    def _load_quantization_config(self):
-        """📥 Crée la config 4-bit quantization"""
-        return BitsAndBytesConfig(
-            load_in_4bit=True,
-            bnb_4bit_quant_type="nf4",
-            bnb_4bit_compute_dtype=torch.float16,
-            bnb_4bit_use_double_quant=True,
-        )
-    
+
     def load_model(self):
         """📥 Charge le modèle en 4-bit (économe en RAM)"""
         self._setup_environment()
-        
-        print(f"📥 Chargement: {self.config['model']['model_id']}")
-        
-        bnb_config = self._load_quantization_config()
-        
+
+        model_cfg = self.config["model"]
+        print(f"📥 Chargement: {model_cfg['model_id']}")
+
+        # CHANGED: was a private _load_quantization_config() with a hardcoded
+        # nf4/float16 recipe, applied unconditionally. Now shared with
+        # STTTrainer via BaseTrainer.build_quantization_config(), and actually
+        # driven by peft.use_4bit — if you ever flip that off (e.g. testing
+        # full fp16 fine-tuning), this now correctly returns None instead of
+        # quantizing anyway.
+        bnb_config = self.build_quantization_config()
+
         self.model = AutoModelForCausalLM.from_pretrained(
-            self.config['model']['model_id'],
+            model_cfg["model_id"],
             quantization_config=bnb_config,
             device_map={"": 0},
             torch_dtype=torch.float16,
-            trust_remote_code=True,
+            trust_remote_code=model_cfg.get("trust_remote_code", True),
+            # NEW: model.use_flash_attention_2 has existed in llm_config.yaml
+            # since Phase 1 but was never actually read anywhere — a dead
+            # config key. Wired now.
+            attn_implementation="flash_attention_2" if model_cfg.get("use_flash_attention_2") else None,
         )
-        
-        self.tokenizer = AutoTokenizer.from_pretrained(
-            self.config['model']['model_id']
-        )
+
+        self.tokenizer = AutoTokenizer.from_pretrained(model_cfg["model_id"])
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
-        
+
         print(f"✅ Modèle chargé")
-    
-    def _get_lora_config(self):
-        """⚙️ Configure les adapteurs LoRA"""
-        lora_cfg = self.config['lora']
-        return LoraConfig(
-            r=lora_cfg['r'],
-            lora_alpha=lora_cfg['alpha'],
-            lora_dropout=lora_cfg['dropout'],
-            target_modules=lora_cfg['target_modules'],
-            bias="none",
-            task_type=TaskType.CAUSAL_LM
-        )
-    
+
     def _get_training_arguments(self):
         """📊 Configure les arguments de training"""
-        train_cfg = self.config['training']
-        
+        train_cfg = self.config["training"]
+
         return TrainingArguments(
-            output_dir=train_cfg['output_dir'],
-            learning_rate=float(train_cfg['learning_rate']),
-            per_device_train_batch_size=int(train_cfg['batch_size']),
-            gradient_accumulation_steps=int(train_cfg['gradient_accumulation_steps']),
-            num_train_epochs=int(train_cfg['epochs']),
-            save_steps=int(train_cfg['save_steps']),
-            logging_steps=int(train_cfg['logging_steps']),
+            output_dir=train_cfg["output_dir"],
+            learning_rate=float(train_cfg["learning_rate"]),
+            # FIXED: were train_cfg['batch_size'] / train_cfg['epochs'] — real
+            # KeyError against llm_config.yaml, see file header.
+            per_device_train_batch_size=int(train_cfg["per_device_train_batch_size"]),
+            gradient_accumulation_steps=int(train_cfg["gradient_accumulation_steps"]),
+            num_train_epochs=int(train_cfg["num_train_epochs"]),
+            save_steps=int(train_cfg["save_steps"]),
+            eval_steps=int(train_cfg.get("eval_steps", train_cfg["save_steps"])),
+            logging_steps=int(train_cfg["logging_steps"]),
             optim="paged_adamw_32bit",
-            fp16=False,
-            bf16=False,
+            # CHANGED: was hardcoded fp16=False, bf16=False regardless of what
+            # llm_config.yaml says (it currently says fp16: true). This is a
+            # REAL BEHAVIOR CHANGE from what was running before, not just a
+            # wiring cleanup — confirm you want fp16 on before your next real
+            # run. 4-bit + fp16 loss-scaling issues are a known QLoRA footgun;
+            # bf16 is usually the safer choice on Ampere+ (RTX 3000-series or
+            # newer) if your GPU supports it — flip fp16: false / bf16: true
+            # in the yaml if so.
+            fp16=bool(train_cfg.get("fp16", False)),
+            bf16=bool(train_cfg.get("bf16", False)),
             eval_strategy="steps",
-            eval_steps=int(train_cfg['save_steps']),
             report_to="none",
             remove_unused_columns=False,
             dataloader_pin_memory=True,
             max_grad_norm=1.0,
-            gradient_checkpointing=True,
+            # CHANGED: was hardcoded True unconditionally — now the actual
+            # toggle from the LoRA & Quantization tab / llm_config.yaml.
+            gradient_checkpointing=bool(train_cfg.get("gradient_checkpointing", True)),
         )
-    
+
     def train(self, train_dataset, eval_dataset):
         """🚀 Lance le fine-tuning"""
         if self.model is None or self.tokenizer is None:
             raise ValueError("❌ engine.load_model() d'abord!")
-        
+
         print("=" * 70)
         print("🔥 LANCEMENT DU FINE-TUNING")
         print("=" * 70)
-        
+
         training_args = self._get_training_arguments()
-        lora_config = self._get_lora_config()
-        
+        # FIXED: was self.config['lora'] via a bespoke _get_lora_config() —
+        # 'lora' doesn't exist in llm_config.yaml, it's 'peft'. Now shared
+        # with STTTrainer via BaseTrainer.build_lora_config().
+        #
+        # NOTE: SFTTrainer wraps the model with this LoraConfig INTERNALLY via
+        # peft_config= below. Do NOT also call self.apply_lora(self.model)
+        # here — that would wrap it twice.
+        lora_config = self.build_lora_config()
+
         print("🔥 SFTTrainer...")
         trainer = SFTTrainer(
             model=self.model,
@@ -116,36 +135,36 @@ class LLMTrainer(BaseTrainer):
             peft_config=lora_config,
             args=training_args,
         )
-        
+
         print("🚀 Training...")
         trainer.train()
-        
+
         print("=" * 70)
         print("✅ FINE-TUNING TERMINÉ!")
         print("=" * 70)
-        
+
         return trainer
-    
+
     def save_model(self, output_path):
         """💾 Sauvegarde le modèle et tokenizer"""
         if self.model is None or self.tokenizer is None:
             raise ValueError("❌ Modèle pas chargé")
-        
+
         print(f"💾 Saving: {output_path}")
         self.model.save_pretrained(output_path)
         self.tokenizer.save_pretrained(output_path)
         print(f"✅ Done!")
-    
+
     def inference(self, text):
         """💬 Inférence - génère du texte"""
         from transformers import pipeline
-        
+
         pipe = pipeline(
             "text-generation",
             model=self.model,
             tokenizer=self.tokenizer,
-            device=0 if self.device == "cuda" else -1
+            device=0 if self.device == "cuda" else -1,
         )
-        
+
         result = pipe(text, max_length=100)
         return result[0]["generated_text"]

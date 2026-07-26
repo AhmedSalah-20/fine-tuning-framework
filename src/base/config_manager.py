@@ -1,0 +1,323 @@
+"""
+src/base/config_manager.py
+
+Phase 2 (LoRA & Quantization) shared config layer.
+
+Single source of truth for:
+  - merging a pipeline's base YAML config (llm_config / stt_config / tts_config,
+    already loaded once at startup in app.py per CLAUDE.md §2.3) with a per-request
+    UI overrides dict, WITHOUT ever writing back to the YAML on disk. This matches
+    the Phase 2 roadmap direction already agreed in CLAUDE.md §6: a PUT that
+    rewrites the YAML has the same shared-mutation-risk shape as the original §4.1
+    pipeline bug, and it makes LoRA experiments invisible in git history. In-memory
+    override + a persisted snapshot solves both.
+  - building REAL peft.LoraConfig / transformers.BitsAndBytesConfig objects from
+    the merged config. This is the validation step: a bad rank/target_modules
+    combo from the UI raises here, before any model download or training attempt.
+  - applying named LoRA presets and local/kaggle environment profiles.
+  - persisting a config snapshot JSON next to a run's Gold dataset
+    (outputs/gold/{pipeline}/{run_id}/lora_config.json), so Phase 4 Benchmarking
+    can later look up exactly which config produced which run_id (CLAUDE.md §6).
+
+Ownership boundary: BaseTrainer keeps owning the training lifecycle
+(load_model/train/save_model/inference — already established, don't touch).
+ConfigManager owns config resolution/validation/persistence and is composed
+INTO BaseTrainer, not merged with it — same "shared cross-pipeline logic goes
+in src/base/" convention as data_sources.py / text_utils.py / persistence.py
+(CLAUDE.md §9).
+"""
+
+import copy
+import json
+import os
+from pathlib import Path
+from typing import Any, Optional
+
+
+# ---------------------------------------------------------------------------
+# LoRA presets — Darija-specific starting points from the Phase 2 roadmap
+# discussion (CLAUDE.md §6). NOT settled answers — validate empirically in
+# Phase 3/4. Kept in Python, not YAML: a preset is a named bundle of several
+# peft: keys for a specific architecture family, not a single tunable, and the
+# API needs to serve this as JSON to the frontend anyway.
+#
+# LLM note: CLAUDE.md's own roadmap reasoning is that Darija dialect adaptation
+# "likely needs MLP capacity, not just attention" — so unlike STT, LLM's
+# "conservative" preset here is still the FULL target_modules set, just at a
+# lower rank, not attention-only. Flag if you wanted attention-only instead.
+# ---------------------------------------------------------------------------
+_LLM_FULL_TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+LORA_PRESETS: dict[str, dict[str, dict[str, Any]]] = {
+    "llm": {
+        "conservative": {
+            "label": "Conservative",
+            "lora_r": 16,
+            "lora_alpha": 32,
+            "target_modules": _LLM_FULL_TARGETS,
+        },
+        "dialect_adapted": {
+            "label": "Dialect-Adapted",
+            "lora_r": 32,
+            "lora_alpha": 64,
+            "target_modules": _LLM_FULL_TARGETS,
+        },
+        "aggressive": {
+            "label": "Aggressive",
+            "lora_r": 64,
+            "lora_alpha": 128,
+            "target_modules": _LLM_FULL_TARGETS,
+        },
+    },
+    "stt": {
+        "conservative": {
+            "label": "Conservative",
+            "lora_r": 8,
+            "lora_alpha": 16,
+            "target_modules": ["q_proj", "v_proj"],
+        },
+        "aggressive": {
+            "label": "Aggressive",
+            "lora_r": 16,
+            "lora_alpha": 32,
+            # CLAUDE.md §6 note: target_modules matches by NAME across encoder +
+            # decoder + cross-attention simultaneously in PEFT for Whisper — this
+            # is not just "the decoder". Check print_trainable_parameters() output
+            # before assuming this expanded where you expect.
+            "target_modules": ["q_proj", "k_proj", "v_proj", "out_proj"],
+        },
+    },
+    "tts": {
+        # TTSTrainer is still a placeholder (CLAUDE.md progress tracker) — kept
+        # here only so the API/UI shape is uniform across all 3 pipeline types.
+        # Not validated against any real TTS training run yet.
+        "conservative": {
+            "label": "Conservative",
+            "lora_r": 8,
+            "lora_alpha": 16,
+            "target_modules": ["q_proj", "v_proj"],
+        },
+    },
+}
+
+# task_type: LLM uses CAUSAL_LM. STT matches the existing choice already
+# committed in stt_trainer.py: task_type="SEQ_2_SEQ_LM". Worth knowing: HF's
+# own most-cited reference LoRA-Whisper notebook (huggingface/peft
+# examples/int8_training) builds LoraConfig with NO task_type at all, since
+# Whisper isn't one of PEFT's standard task types — SEQ_2_SEQ_LM is a
+# reasonable choice but not the only one seen in the wild. Not changing the
+# existing committed choice here; just flagging it as something to watch
+# during the Phase 3 smoke test (e.g. if generate()-based inference behaves
+# oddly after LoRA-wrapping).
+LORA_TASK_TYPE: dict[str, Optional[str]] = {
+    "llm": "CAUSAL_LM",
+    "stt": "SEQ_2_SEQ_LM",
+    "tts": None,
+}
+
+# ---------------------------------------------------------------------------
+# Environment profiles (§8 local-vs-Kaggle, formalized per §6 Phase 2 roadmap).
+# Local defaults assume at least a small CUDA GPU is present for the smoke test
+# (§8) — if you're truly CPU-only, flip use_4bit to False per-request via
+# overrides, since bitsandbytes 4-bit needs CUDA.
+# ---------------------------------------------------------------------------
+ENVIRONMENT_PROFILES: dict[str, dict[str, dict[str, Any]]] = {
+    "llm": {
+        "local": {"model_id": "TinyLlama/TinyLlama-1.1B-Chat-v1.0", "per_device_train_batch_size": 1,
+                   "gradient_accumulation_steps": 4, "max_samples": 200, "use_4bit": True},
+        "kaggle": {"model_id": "Qwen/Qwen2-7B-Instruct", "per_device_train_batch_size": 2,
+                   "gradient_accumulation_steps": 8, "max_samples": None, "use_4bit": True},
+    },
+    "stt": {
+        "local": {"model_id": "openai/whisper-small", "per_device_train_batch_size": 2,
+                  "gradient_accumulation_steps": 4, "max_samples": 200, "use_4bit": True},
+        "kaggle": {"model_id": "openai/whisper-large-v3", "per_device_train_batch_size": 4,
+                   "gradient_accumulation_steps": 8, "max_samples": None, "use_4bit": True},
+    },
+    "tts": {
+        # Same model both sides on purpose — mms-tts-ara is small enough that
+        # local/kaggle only really differ in batch size for now. Revisit once
+        # TTSTrainer is real (Phase 5) and you know its actual memory profile.
+        "local": {"model_id": "facebook/mms-tts-ara", "per_device_train_batch_size": 2,
+                  "gradient_accumulation_steps": 4, "max_samples": 200, "use_4bit": False},
+        "kaggle": {"model_id": "facebook/mms-tts-ara", "per_device_train_batch_size": 8,
+                   "gradient_accumulation_steps": 4, "max_samples": None, "use_4bit": False},
+    },
+}
+
+
+def build_lora_config_from_dict(peft_cfg: dict, task_type: Optional[str] = None):
+    """Pure function: dict -> real peft.LoraConfig. Factored out so BOTH
+    ConfigManager (validating at the API layer, before a trainer even exists)
+    AND BaseTrainer (building the same object again inside a trainer's
+    load_model()/train(), from self.config['peft']) call this ONE
+    implementation instead of each having their own inline construction —
+    that duplication is exactly what caused llm_trainer.py's config-key
+    mismatch bug in the first place (§9's "shared logic goes in src/base/,
+    not duplicated" convention, applied here)."""
+    from peft import LoraConfig
+
+    kwargs = dict(
+        r=int(peft_cfg["lora_r"]),
+        lora_alpha=int(peft_cfg["lora_alpha"]),
+        lora_dropout=float(peft_cfg.get("lora_dropout", 0.05)),
+        target_modules=list(peft_cfg["target_modules"]),
+        bias="none",
+    )
+    if task_type:
+        kwargs["task_type"] = task_type
+    return LoraConfig(**kwargs)
+
+
+def build_quantization_config_from_dict(peft_cfg: dict, bf16: bool = False):
+    """Pure function: dict -> real transformers.BitsAndBytesConfig, or None if
+    use_4bit is off. Same sharing rationale as build_lora_config_from_dict."""
+    if not peft_cfg.get("use_4bit", False):
+        return None
+    import torch
+    from transformers import BitsAndBytesConfig
+
+    return BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_compute_dtype=torch.bfloat16 if bf16 else torch.float16,
+        bnb_4bit_use_double_quant=True,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Candidate target_modules per pipeline type — the full set the UI can offer
+# as toggleable tags. Kept here (not in the frontend) for the same reason
+# LORA_PRESETS/ENVIRONMENT_PROFILES are: one source of truth, served as JSON.
+# This also captures a real architecture difference worth not hardcoding
+# twice: Whisper's attention output projection is named "out_proj", not
+# "o_proj" like LLaMA/Qwen-family models — a naming detail that's easy to
+# silently get wrong if the frontend maintains its own copy.
+# ---------------------------------------------------------------------------
+AVAILABLE_TARGET_MODULES: dict[str, list[str]] = {
+    "llm": ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+    "stt": ["q_proj", "k_proj", "v_proj", "out_proj"],
+    "tts": ["q_proj", "v_proj"],
+}
+
+
+def _deep_merge(base: dict, override: dict) -> dict:
+    """Recursively merge `override` into a DEEP COPY of `base`. Never mutates either
+    input. Worth being paranoid about this specifically: ConfigManager instances get
+    built per-request from the SAME module-level yaml dict app.py loaded once at
+    startup (llm_config/stt_config/tts_config) — this is exactly the shallow-copy
+    mutation bug class the original §4.1 pipeline bug already burned you on once."""
+    result = copy.deepcopy(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(result.get(key), dict):
+            result[key] = _deep_merge(result[key], value)
+        else:
+            result[key] = value
+    return result
+
+
+class ConfigManager:
+    """
+    Wraps one pipeline's base YAML config (as already loaded into memory by app.py
+    at startup) plus a per-request overrides dict from the UI. Never touches the
+    YAML file on disk — see module docstring.
+
+    Usage (mirrors the pattern app.py's pipeline routes already use for
+    advanced_config, per CLAUDE.md §2.3):
+
+        cm = ConfigManager("llm", llm_config, request.overrides)
+        cm.apply_environment(request.environment)      # optional
+        cm.apply_preset(request.preset)                 # optional
+        lora_cfg = cm.build_lora_config()                # validates
+        quant_cfg = cm.build_quantization_config()        # validates
+        snapshot_path = cm.save_snapshot(request.run_id)
+    """
+
+    def __init__(self, pipeline_type: str, base_config: dict, overrides: Optional[dict] = None):
+        if pipeline_type not in ("llm", "stt", "tts"):
+            raise ValueError(f"Unknown pipeline_type: {pipeline_type!r}")
+        self.pipeline_type = pipeline_type
+        self.base_config = base_config
+        self.overrides = overrides or {}
+        self._environment: Optional[str] = None
+        self._merged: Optional[dict] = None
+
+    def merged(self) -> dict:
+        """dataset: is intentionally left untouched here — Phase 2 only overrides
+        model:/peft:/training:. Dataset config stays the Data Pipeline tab's job,
+        keeping the two tabs' responsibilities from bleeding into each other."""
+        if self._merged is None:
+            relevant_overrides = {
+                k: v for k, v in self.overrides.items() if k in ("model", "peft", "training")
+            }
+            self._merged = _deep_merge(self.base_config, relevant_overrides)
+        return self._merged
+
+    def apply_preset(self, preset_name: str) -> "ConfigManager":
+        """Overwrite the merged peft: block with a named preset's values. Returns
+        self for chaining. Raises KeyError (caller maps this to HTTP 400) if the
+        preset doesn't exist for this pipeline_type — fail loud, don't silently
+        fall back to something the user didn't ask for."""
+        presets = LORA_PRESETS.get(self.pipeline_type, {})
+        if preset_name not in presets:
+            raise KeyError(
+                f"Unknown preset {preset_name!r} for {self.pipeline_type}. "
+                f"Available: {list(presets.keys())}"
+            )
+        preset = {k: v for k, v in presets[preset_name].items() if k != "label"}
+        self.merged()["peft"].update(preset)
+        return self
+
+    def apply_environment(self, environment: str) -> "ConfigManager":
+        """Overwrite model_id / batch size / max_samples / use_4bit from the
+        local|kaggle profile. UI-selected environment always wins over whatever
+        happens to be sitting in the YAML."""
+        profiles = ENVIRONMENT_PROFILES.get(self.pipeline_type, {})
+        if environment not in profiles:
+            raise KeyError(f"Unknown environment {environment!r}. Available: {list(profiles.keys())}")
+        profile = profiles[environment]
+        merged = self.merged()
+        merged["model"]["model_id"] = profile["model_id"]
+        merged["training"]["per_device_train_batch_size"] = profile["per_device_train_batch_size"]
+        merged["training"]["gradient_accumulation_steps"] = profile["gradient_accumulation_steps"]
+        merged.setdefault("dataset", {})["max_samples"] = profile["max_samples"]
+        merged["peft"]["use_4bit"] = profile["use_4bit"]
+        self._environment = environment
+        return self
+
+    def build_lora_config(self):
+        """Constructs and returns a REAL peft.LoraConfig. If the UI sent a bad
+        rank/target_modules combo, this raises here — before any model download
+        or training attempt, not mid-run."""
+        task_type = LORA_TASK_TYPE.get(self.pipeline_type)
+        return build_lora_config_from_dict(self.merged()["peft"], task_type=task_type)
+
+    def build_quantization_config(self):
+        """Returns a transformers.BitsAndBytesConfig, or None if use_4bit is off
+        for this run (e.g. TTS's mms-tts-ara default — see ENVIRONMENT_PROFILES)."""
+        merged = self.merged()
+        return build_quantization_config_from_dict(merged["peft"], bf16=bool(merged["training"].get("bf16")))
+
+    def save_snapshot(self, run_id: str, output_dir: Optional[str] = None) -> str:
+        """Persists the merged model:/peft:/training: config as JSON alongside the
+        Gold layer — outputs/gold/{pipeline}/{run_id}/lora_config.json by default,
+        matching persistence.py's existing layout (CLAUDE.md §4.1) so Phase 4
+        Benchmarking can find both the dataset and the config from one run_id.
+        dataset: is deliberately excluded — that's already fully captured by the
+        Gold dataset itself."""
+        base_dir = output_dir or os.path.join("outputs", "gold", self.pipeline_type, run_id)
+        Path(base_dir).mkdir(parents=True, exist_ok=True)
+        snapshot_path = os.path.join(base_dir, "lora_config.json")
+
+        merged = self.merged()
+        snapshot = {
+            "pipeline_type": self.pipeline_type,
+            "run_id": run_id,
+            "environment": self._environment,
+            "model": merged["model"],
+            "peft": merged["peft"],
+            "training": merged["training"],
+        }
+        with open(snapshot_path, "w", encoding="utf-8") as f:
+            json.dump(snapshot, f, indent=2, ensure_ascii=False)
+        return snapshot_path

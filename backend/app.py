@@ -3,6 +3,7 @@ import io
 import base64
 import logging
 from pathlib import Path
+from datetime import datetime
 import yaml
 import json
 import os
@@ -24,6 +25,7 @@ from src.pipelines.llm_pipeline import LLMPipeline
 from src.pipelines.stt_pipeline import STTPipeline
 from src.pipelines.tts_pipeline import TTSPipeline
 from src.base.persistence import save_gold_dataset
+from src.base.config_manager import ConfigManager, LORA_PRESETS, ENVIRONMENT_PROFILES, AVAILABLE_TARGET_MODULES
 
 # ==========================================
 # 1. LOGGING & APP INITIALIZATION
@@ -99,6 +101,16 @@ llm_config = load_config("configs/llm_config.yaml")
 stt_config = load_config("configs/stt_config.yaml")
 tts_config = load_config("configs/tts_config.yaml")
 
+_CONFIG_MAP = {"llm": llm_config, "stt": stt_config, "tts": tts_config}
+
+# FIXED (Phase 2): /api/training/status and /api/training/start/{model_type} below
+# both do `global training_state` and then read/write into it, but nothing in this
+# file ever initialized it — the first call to either route raised NameError:
+# name 'training_state' is not defined. Real bug in the existing stub, not
+# something Phase 1 introduced; fixing it here since Phase 2 is the first time
+# these routes actually get exercised with a real request body.
+training_state = {"status": "idle", "model": None}
+
 
 # ==========================================
 # 4. PYDANTIC MODELS
@@ -117,6 +129,17 @@ class PipelineRequest(BaseModel):
     dataset_path: str
     advanced_config: Optional[Dict[str, Any]] = None
     output_dir: Optional[str] = None  # JDID: tawa yesta3mlou l'Gold persistence (§4.5) ken l'user 7atou
+
+
+# NEW (Phase 2 — LoRA & Quantization): body for POST /api/training/start/{model_type}.
+# run_id ties back to a Gold dataset already persisted by a Data Pipeline run
+# (§4.1 persistence.py). overrides mirrors advanced_config's shape above
+# (model:/peft:/training: only — dataset: config stays the Data Pipeline tab's job).
+class TrainingStartRequest(BaseModel):
+    run_id: str
+    environment: str = "local"          # "local" | "kaggle"
+    preset: Optional[str] = None        # "conservative" | "dialect_adapted" | "aggressive" | None (custom)
+    overrides: Dict[str, Any] = {}      # {"model": {...}, "peft": {...}, "training": {...}}
 
 # 🚨 زيد هذا هنا باش FastAPI يفهم الـ Credentials
 class LoginCredentials(BaseModel):
@@ -635,11 +658,25 @@ def process_tts_pipeline(request: PipelineRequest):
 
 @app.get("/api/config/{model_type}")
 async def get_config(model_type: str):
-    if model_type == "llm":
-        return llm_config
-    elif model_type == "stt":
-        return stt_config
-    return JSONResponse(status_code=400, content={"error": "Unknown model type"})
+    """CHANGED (Phase 2): this route already existed but (a) had no 'tts' branch
+    at all — a real gap, GET /api/config/tts always fell through to the error
+    response — and (b) returned the raw YAML dict with no presets/environment
+    info, so the LoRA & Quantization tab had nothing to hydrate itself from.
+    Not currently called anywhere in script.js (grepped — no fetch references
+    it), so widening its response shape here doesn't risk breaking anything
+    that already depends on the old bare-dict shape."""
+    if model_type not in _CONFIG_MAP:
+        return JSONResponse(status_code=400, content={"status": "error", "message": f"Unknown model type: {model_type}"})
+    cfg = _CONFIG_MAP[model_type]
+    return {
+        "status": "success",
+        "model": cfg.get("model", {}),
+        "peft": cfg.get("peft", {}),
+        "training": cfg.get("training", {}),
+        "presets": LORA_PRESETS.get(model_type, {}),
+        "environments": ENVIRONMENT_PROFILES.get(model_type, {}),
+        "available_target_modules": AVAILABLE_TARGET_MODULES.get(model_type, []),
+    }
 
 
 @app.post("/api/stt/transcribe")
@@ -652,20 +689,107 @@ async def synthesize_speech(text: str):
     return {"status": "success", "audio_path": "/static/sample-audio.wav"}
 
 
+@app.get("/api/training/runs/{model_type}")
+async def list_training_runs(model_type: str):
+    """NEW: lists run_ids under outputs/gold/{model_type}/ by scanning the
+    filesystem — there's no run-tracking DB, this is a directory listing, not
+    a query. Backs the LoRA & Quantization tab's Gold Run ID dropdown,
+    replacing the previous window.lastRunIds session-memory approach (gone
+    after a page reload) with something that survives it.
+
+    Known limitation, same shape as ConfigManager.save_snapshot()'s: only
+    finds runs under the DEFAULT outputs/gold root. A pipeline run persisted
+    via a custom PipelineRequest.output_dir override won't show up here,
+    since nothing records where those went.
+
+    Deliberately does NOT parse the Gold dataset's internal dataset_info.json
+    for row counts — that needs datasets.load_from_disk(), a real (if fast)
+    load per run, too slow to do for every run in this list. What IS parsed:
+    lora_config.json, if a Phase 2 config was already snapshotted for that
+    run — that file's schema is ours (ConfigManager.save_snapshot()), so it's
+    safe to read directly. Each run's created_at is the directory's mtime,
+    since I haven't seen persistence.py and don't want to assume a run_id
+    string format (e.g. that it embeds a timestamp) I haven't confirmed."""
+    if model_type not in _CONFIG_MAP:
+        return JSONResponse(status_code=400, content={"status": "error", "message": f"Unknown model type: {model_type}"})
+
+    gold_root = Path("outputs") / "gold" / model_type
+    runs = []
+
+    if gold_root.exists():
+        run_dirs = [p for p in gold_root.iterdir() if p.is_dir()]
+        run_dirs.sort(key=lambda p: p.stat().st_mtime, reverse=True)  # newest first
+
+        for run_dir in run_dirs:
+            snapshot = None
+            snapshot_path = run_dir / "lora_config.json"
+            if snapshot_path.exists():
+                try:
+                    with open(snapshot_path, encoding="utf-8") as f:
+                        snapshot = json.load(f)
+                except Exception as e:
+                    logger.warning(f"⚠️ Could not read {snapshot_path}: {e}")
+
+            runs.append({
+                "run_id": run_dir.name,
+                "created_at": datetime.fromtimestamp(run_dir.stat().st_mtime).isoformat(),
+                "has_gold_data": (run_dir / "train").exists() or (run_dir / "val").exists(),
+                "has_config_snapshot": snapshot is not None,
+                "model_id": (snapshot.get("model") or {}).get("model_id") if snapshot else None,
+                "environment": snapshot.get("environment") if snapshot else None,
+            })
+
+    return {"status": "success", "model_type": model_type, "runs": runs}
+
+
 @app.get("/api/training/status")
 async def get_training_status():
     return training_state
 
 
 @app.post("/api/training/start/{model_type}")
-async def start_training(model_type: str):
+async def start_training(model_type: str, request: TrainingStartRequest):
+    """CHANGED (Phase 2): was a no-body stub that just flipped training_state
+    and returned a canned message. Phase 2 scope stops short of actually
+    training (that's Phase 3, §6 roadmap): this now merges config + overrides,
+    applies the environment profile and/or named preset, VALIDATES by
+    constructing real LoraConfig/BitsAndBytesConfig objects (raises here on a
+    bad rank/target_modules combo — before any model download), and persists
+    the snapshot next to the run's Gold dataset. Phase 3 extends this same
+    handler to actually kick off a background training thread on top of the
+    now-validated, now-persisted config, so the frontend's fetch call won't
+    need to change shape when that lands."""
     global training_state
-    training_state["status"] = "running"
+
+    if model_type not in _CONFIG_MAP:
+        return JSONResponse(status_code=400, content={"status": "error", "message": f"Unknown model type: {model_type}"})
+
+    try:
+        cm = ConfigManager(model_type, _CONFIG_MAP[model_type], request.overrides)
+        cm.apply_environment(request.environment)
+        if request.preset:
+            cm.apply_preset(request.preset)
+
+        cm.build_lora_config()          # raises if rank/target_modules invalid
+        cm.build_quantization_config()  # raises if bnb kwargs invalid
+
+        snapshot_path = cm.save_snapshot(request.run_id)
+    except KeyError as e:
+        return JSONResponse(status_code=400, content={"status": "error", "message": str(e)})
+    except Exception as e:
+        logger.error(f"❌ Training config error ({model_type}): {e}")
+        return JSONResponse(status_code=400, content={"status": "error", "message": f"Invalid LoRA/quantization config: {e}"})
+
+    training_state["status"] = "configured"
     training_state["model"] = model_type
-    
-    if model_type == "llm":
-        return {"status": "success", "message": f"{model_type} training started"}
-    return {"status": "warning", "message": f"Training for {model_type} not yet implemented"}
+
+    return {
+        "status": "success",
+        "run_id": request.run_id,
+        "snapshot_path": snapshot_path,
+        "config": cm.merged(),
+        "message": "Config validated and snapshotted. Real training kicks off in Phase 3.",
+    }
 
 
 @app.get("/api/health")

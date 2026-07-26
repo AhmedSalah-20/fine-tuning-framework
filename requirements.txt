@@ -1,9 +1,9 @@
 fastapi==0.104.1
 uvicorn==0.24.0
 
-torch==2.2.0
-torchvision==0.17.0
-torchaudio==2.2.0
+torch==2.13.0
+torchvision==0.28.0
+torchaudio==2.11.0
 
 transformers==4.35.2
 datasets==2.14.5
@@ -23,3 +23,4 @@ python-multipart==0.0.6
 setuptools<82
 
 ftfy==6.3.1
+bitsandbytes==0.50.0

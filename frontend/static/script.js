@@ -36,6 +36,7 @@ const PIPELINE_SCHEMA = {
             { key: "language", label: "Language", type: "text", default: "ar" },
             { key: "task", label: "Task", type: "text", default: "transcribe" },
             { key: "max_label_length", label: "Max Label Length", type: "number", default: 448 },
+            { key: "use_flash_attention_2", label: "Use Flash Attention 2", type: "boolean", default: false },
         ]
     },
 
@@ -172,6 +173,411 @@ function collectAdvancedConfig() {
 
     return config;
 }
+
+// ==========================================
+// LORA & QUANTIZATION (PHASE 2) — unlike PIPELINE_SCHEMA above, presets,
+// environment profiles, and the target-module candidate list are NOT
+// hardcoded here. They're fetched from GET /api/config/{model_type}, which
+// serves them straight from src/base/config_manager.py — one source of
+// truth, matching the stated Phase 2 priority ("UI must fetch these
+// defaults dynamically").
+// ==========================================
+let loraConfigCache = {};        // { llm: {...last GET response...}, stt: {...}, tts: {...} }
+let loraSelectedPreset = null;   // "conservative" | "dialect_adapted" | "aggressive" | null (= Custom)
+
+// TRAINING_SCHEMA — the training: block, per pipeline type. Reuses the SAME
+// renderField()/renderConfigSection() functions already defined above for
+// PIPELINE_SCHEMA (§9 "shared logic, not duplicated" — no new renderer
+// written for this). Field lists differ for real reasons, not copy-paste
+// drift: LLM uses warmup_ratio + lr_scheduler_type; STT/TTS use warmup_steps
+// instead (matches the actual yaml keys, confirmed against all 3 files).
+// fp16/bf16 are NOT here — they're the single "Precision" selector in the
+// Memory & Optimization card instead (#lora-precision), since HF's
+// TrainingArguments doesn't want both true at once. output_dir and
+// evaluation_strategy are deliberately excluded too — not really per-run
+// tunables (see config.html's card description for why).
+const TRAINING_SCHEMA = {
+    llm: [
+        { key: "num_train_epochs", label: "Epochs", type: "number", default: 3, group: "Schedule" },
+        { key: "per_device_train_batch_size", label: "Train Batch Size", type: "number", default: 2, group: "Schedule" },
+        { key: "per_device_eval_batch_size", label: "Eval Batch Size", type: "number", default: 2, group: "Schedule" },
+        { key: "gradient_accumulation_steps", label: "Grad. Accumulation Steps", type: "number", default: 8, group: "Schedule" },
+        { key: "learning_rate", label: "Learning Rate", type: "number", step: "0.00001", default: 0.0002, group: "Schedule" },
+        { key: "warmup_ratio", label: "Warmup Ratio", type: "number", step: "0.01", default: 0.1, group: "Schedule" },
+        { key: "lr_scheduler_type", label: "LR Scheduler", type: "text", default: "cosine", group: "Schedule" },
+
+        { key: "eval_steps", label: "Eval Steps", type: "number", default: 200, group: "Checkpointing & Eval" },
+        { key: "save_steps", label: "Save Steps", type: "number", default: 200, group: "Checkpointing & Eval" },
+        { key: "logging_steps", label: "Logging Steps", type: "number", default: 50, group: "Checkpointing & Eval" },
+        { key: "save_total_limit", label: "Save Total Limit", type: "number", default: 3, group: "Checkpointing & Eval" },
+
+        { key: "load_best_model_at_end", label: "Load Best Model at End", type: "boolean", default: true, group: "Best Model Selection" },
+        { key: "metric_for_best_model", label: "Metric for Best Model", type: "text", default: "eval_loss", group: "Best Model Selection" },
+        { key: "greater_is_better", label: "Greater is Better", type: "boolean", default: false, group: "Best Model Selection" },
+    ],
+    stt: [
+        { key: "num_train_epochs", label: "Epochs", type: "number", default: 3, group: "Schedule" },
+        { key: "per_device_train_batch_size", label: "Train Batch Size", type: "number", default: 2, group: "Schedule" },
+        { key: "per_device_eval_batch_size", label: "Eval Batch Size", type: "number", default: 2, group: "Schedule" },
+        { key: "gradient_accumulation_steps", label: "Grad. Accumulation Steps", type: "number", default: 8, group: "Schedule" },
+        { key: "learning_rate", label: "Learning Rate", type: "number", step: "0.000001", default: 0.00001, group: "Schedule" },
+        { key: "warmup_steps", label: "Warmup Steps", type: "number", default: 100, group: "Schedule" },
+
+        { key: "eval_steps", label: "Eval Steps", type: "number", default: 500, group: "Checkpointing & Eval" },
+        { key: "save_steps", label: "Save Steps", type: "number", default: 500, group: "Checkpointing & Eval" },
+        { key: "logging_steps", label: "Logging Steps", type: "number", default: 50, group: "Checkpointing & Eval" },
+        { key: "save_total_limit", label: "Save Total Limit", type: "number", default: 2, group: "Checkpointing & Eval" },
+
+        { key: "load_best_model_at_end", label: "Load Best Model at End", type: "boolean", default: true, group: "Best Model Selection" },
+        { key: "metric_for_best_model", label: "Metric for Best Model", type: "text", default: "wer", group: "Best Model Selection" },
+        { key: "greater_is_better", label: "Greater is Better", type: "boolean", default: false, group: "Best Model Selection" },
+    ],
+    tts: [
+        { key: "num_train_epochs", label: "Epochs", type: "number", default: 3, group: "Schedule" },
+        { key: "per_device_train_batch_size", label: "Train Batch Size", type: "number", default: 2, group: "Schedule" },
+        { key: "per_device_eval_batch_size", label: "Eval Batch Size", type: "number", default: 2, group: "Schedule" },
+        { key: "gradient_accumulation_steps", label: "Grad. Accumulation Steps", type: "number", default: 4, group: "Schedule" },
+        { key: "learning_rate", label: "Learning Rate", type: "number", step: "0.00001", default: 0.0001, group: "Schedule" },
+        { key: "warmup_steps", label: "Warmup Steps", type: "number", default: 100, group: "Schedule" },
+
+        { key: "eval_steps", label: "Eval Steps", type: "number", default: 200, group: "Checkpointing & Eval" },
+        { key: "save_steps", label: "Save Steps", type: "number", default: 200, group: "Checkpointing & Eval" },
+        { key: "logging_steps", label: "Logging Steps", type: "number", default: 50, group: "Checkpointing & Eval" },
+        { key: "save_total_limit", label: "Save Total Limit", type: "number", default: 2, group: "Checkpointing & Eval" },
+
+        { key: "load_best_model_at_end", label: "Load Best Model at End", type: "boolean", default: true, group: "Best Model Selection" },
+        { key: "metric_for_best_model", label: "Metric for Best Model", type: "text", default: "eval_loss", group: "Best Model Selection" },
+        { key: "greater_is_better", label: "Greater is Better", type: "boolean", default: false, group: "Best Model Selection" },
+    ],
+};
+
+function renderLoraTrainingFields(pipelineType) {
+    const container = document.getElementById('lora-training-fields');
+    const fields = TRAINING_SCHEMA[pipelineType] || [];
+    container.innerHTML = renderConfigSection(fields, 'training');
+
+    // Event delegation, attached once: renderField() (shared with the Data
+    // Pipeline tab's Advanced Config panel) doesn't wire per-field onchange
+    // handlers, so without this the summary bar wouldn't reflect edits to
+    // e.g. Epochs until some OTHER field was also touched. Attached on the
+    // container (survives innerHTML resets on re-render) rather than on
+    // renderField() itself, to avoid changing shared code for a LoRA-tab-only need.
+    if (!container.dataset.listenerAttached) {
+        container.addEventListener('input', updateLoraSummary);
+        container.addEventListener('change', updateLoraSummary);
+        container.dataset.listenerAttached = 'true';
+    }
+}
+
+function hydrateLoraTrainingFields(pipelineType, trainingCfg) {
+    const fields = TRAINING_SCHEMA[pipelineType] || [];
+    fields.forEach(field => {
+        const el = document.getElementById(`cfg_training_${field.key}`);
+        if (!el || trainingCfg[field.key] === undefined) return; // leave schema default rendered
+        if (field.type === 'boolean') el.checked = !!trainingCfg[field.key];
+        else el.value = trainingCfg[field.key];
+    });
+}
+
+function collectLoraTrainingFields(pipelineType) {
+    const fields = TRAINING_SCHEMA[pipelineType] || [];
+    const collected = {};
+    fields.forEach(field => {
+        const el = document.getElementById(`cfg_training_${field.key}`);
+        if (!el) return;
+        if (field.type === 'boolean') collected[field.key] = el.checked;
+        else if (field.type === 'number') {
+            const v = parseFloat(String(el.value).replace(',', '.'));
+            collected[field.key] = isNaN(v) ? field.default : v;
+        } else {
+            collected[field.key] = el.value;
+        }
+    });
+    return collected;
+}
+
+async function initLoraTab() {
+    const pipelineType = document.getElementById('lora-pipeline-type').value;
+    await loadLoraConfig(pipelineType);
+}
+
+async function onLoraPipelineTypeChange() {
+    await loadLoraConfig(document.getElementById('lora-pipeline-type').value);
+}
+
+function onLoraEnvironmentChange() {
+    // Re-render from the ALREADY-FETCHED config (no need to re-hit the API —
+    // environments/presets/model defaults for this pipeline_type don't change,
+    // only which environment's profile we're reading from).
+    const pipelineType = document.getElementById('lora-pipeline-type').value;
+    const data = loraConfigCache[pipelineType];
+    if (data) renderLoraForm(pipelineType, data);
+}
+
+async function loadLoraConfig(pipelineType) {
+    const statusEl = document.getElementById('lora-status-text');
+    try {
+        const [configRes, runsRes] = await Promise.all([
+            fetch(`/api/config/${pipelineType}`),
+            fetch(`/api/training/runs/${pipelineType}`),
+        ]);
+        const data = await configRes.json();
+        const runsData = await runsRes.json();
+
+        if (data.status !== 'success') {
+            statusEl.innerHTML = "❌ " + (data.message || "Could not load config");
+            statusEl.style.color = "#dc2626";
+            return;
+        }
+
+        loraConfigCache[pipelineType] = data;
+        renderLoraForm(pipelineType, data);
+        renderRunOptions(runsData && runsData.status === 'success' ? runsData.runs : []);
+        statusEl.innerHTML = "";
+    } catch (err) {
+        statusEl.innerHTML = "❌ Connection failed: " + err.message;
+        statusEl.style.color = "#dc2626";
+    }
+}
+
+function renderRunOptions(runs) {
+    const select = document.getElementById('lora-run-id');
+    select.innerHTML = '';
+
+    if (!runs || runs.length === 0) {
+        const opt = document.createElement('option');
+        opt.value = '';
+        opt.textContent = 'No Gold runs found — run the Data Pipeline first';
+        select.appendChild(opt);
+        return;
+    }
+
+    // Backend already sorts newest-first (by directory mtime), so the
+    // default selection below (runs[0]) is the most recent run.
+    runs.forEach(run => {
+        const opt = document.createElement('option');
+        opt.value = run.run_id;
+        const when = new Date(run.created_at).toLocaleString();
+        const modelBit = run.model_id ? ` · ${run.model_id}` : '';
+        const snapshotBit = run.has_config_snapshot ? ' ✓ configured' : '';
+        opt.textContent = `${run.run_id} — ${when}${modelBit}${snapshotBit}`;
+        select.appendChild(opt);
+    });
+
+    select.value = runs[0].run_id;
+}
+
+function renderLoraForm(pipelineType, data) {
+    const environment = document.getElementById('lora-environment').value || 'local';
+    const envProfile = (data.environments && data.environments[environment]) || {};
+
+    // Model ID — environment profile wins on (re-)hydrate; still a free-text
+    // input below, so any HF id can be typed in afterward (§ "extreme
+    // reusability" priority — this isn't locked to a fixed model list).
+    document.getElementById('lora-model-id').value = envProfile.model_id || data.model.model_id || '';
+
+    renderLoraPresets(data.presets || {});
+    renderLoraTargetModules(data.available_target_modules || [], (data.peft && data.peft.target_modules) || []);
+
+    document.getElementById('lora-rank').value = data.peft.lora_r;
+    document.getElementById('lora-alpha').value = data.peft.lora_alpha;
+    const dropoutPct = Math.round((data.peft.lora_dropout ?? 0.05) * 100);
+    document.getElementById('lora-dropout').value = dropoutPct;
+    document.getElementById('lora-dropout-label').textContent = (dropoutPct / 100).toFixed(2);
+
+    document.getElementById('lora-use-4bit').checked = envProfile.use_4bit ?? data.peft.use_4bit ?? true;
+    document.getElementById('lora-gradient-checkpointing').checked = data.training.gradient_checkpointing ?? true;
+    document.getElementById('lora-flash-attn').checked = data.model.use_flash_attention_2 ?? false;
+    document.getElementById('lora-precision').value = data.training.bf16 ? 'bf16' : (data.training.fp16 ? 'fp16' : 'fp32');
+
+    // NEW: Training Hyperparameters card. Re-rendered (not just re-hydrated)
+    // on every call since LLM/STT/TTS have different field sets. Batch size
+    // and grad-accum-steps specifically get the ENVIRONMENT profile's values
+    // where present, not just the yaml's — matching what
+    // ConfigManager.apply_environment() actually overwrites server-side, so
+    // this card previews the real post-merge values before you even click
+    // Launch, not a stale yaml snapshot.
+    renderLoraTrainingFields(pipelineType);
+    const trainingForDisplay = Object.assign({}, data.training);
+    if (envProfile.per_device_train_batch_size !== undefined) {
+        trainingForDisplay.per_device_train_batch_size = envProfile.per_device_train_batch_size;
+    }
+    if (envProfile.gradient_accumulation_steps !== undefined) {
+        trainingForDisplay.gradient_accumulation_steps = envProfile.gradient_accumulation_steps;
+    }
+    hydrateLoraTrainingFields(pipelineType, trainingForDisplay);
+
+    loraSelectedPreset = null; // fresh hydrate = nothing "active" until clicked
+    highlightActivePreset();
+    updateLoraSummary();
+}
+
+function renderLoraPresets(presets) {
+    const container = document.getElementById('lora-presets');
+    container.innerHTML = '';
+
+    Object.entries(presets).forEach(([key, preset]) => {
+        const tag = document.createElement('span');
+        tag.className = 'tag preset-tag';
+        tag.textContent = preset.label;
+        tag.dataset.presetKey = key;
+        tag.onclick = () => applyLoraPreset(key, preset);
+        container.appendChild(tag);
+    });
+
+    // "Custom" — clears the active preset highlight without touching values,
+    // for after you've hand-edited a field.
+    const customTag = document.createElement('span');
+    customTag.className = 'tag preset-tag';
+    customTag.textContent = 'Custom';
+    customTag.dataset.presetKey = '';
+    customTag.onclick = () => { loraSelectedPreset = null; highlightActivePreset(); updateLoraSummary(); };
+    container.appendChild(customTag);
+}
+
+function applyLoraPreset(key, preset) {
+    document.getElementById('lora-rank').value = preset.lora_r;
+    document.getElementById('lora-alpha').value = preset.lora_alpha;
+    document.querySelectorAll('#lora-target-modules .tag').forEach(t => {
+        t.classList.toggle('active', preset.target_modules.includes(t.dataset.module));
+    });
+    loraSelectedPreset = key;
+    highlightActivePreset();
+    updateLoraSummary();
+}
+
+function highlightActivePreset() {
+    document.querySelectorAll('#lora-presets .tag').forEach(t => {
+        t.classList.toggle('active', t.dataset.presetKey === (loraSelectedPreset || ''));
+    });
+}
+
+function renderLoraTargetModules(available, active) {
+    const container = document.getElementById('lora-target-modules');
+    container.innerHTML = '';
+    available.forEach(mod => {
+        const tag = document.createElement('span');
+        tag.className = 'tag' + (active.includes(mod) ? ' active' : '');
+        tag.textContent = mod;
+        tag.dataset.module = mod;
+        tag.onclick = () => {
+            tag.classList.toggle('active');
+            loraSelectedPreset = null; // manual edit -> no longer exactly "that" preset
+            highlightActivePreset();
+            updateLoraSummary();
+        };
+        container.appendChild(tag);
+    });
+}
+
+function collectLoraTargetModules() {
+    return Array.from(document.querySelectorAll('#lora-target-modules .tag.active')).map(t => t.dataset.module);
+}
+
+function stepLoraField(id, delta) {
+    const el = document.getElementById(id);
+    const next = Math.max(1, (parseInt(el.value, 10) || 0) + delta);
+    el.value = next;
+    onLoraFieldEdited();
+}
+
+function onLoraFieldEdited() {
+    loraSelectedPreset = null;
+    highlightActivePreset();
+    updateLoraSummary();
+}
+
+function onLoraDropoutInput(rawValue) {
+    document.getElementById('lora-dropout-label').textContent = (rawValue / 100).toFixed(2);
+    updateLoraSummary();
+}
+
+function updateLoraSummary() {
+    const r = document.getElementById('lora-rank').value;
+    const alpha = document.getElementById('lora-alpha').value;
+    const modules = collectLoraTargetModules();
+    const use4bit = document.getElementById('lora-use-4bit').checked;
+    const precisionEl = document.getElementById('lora-precision');
+    const precision = precisionEl ? precisionEl.value : '';
+    // Read from the live field (post-edit, post-environment-override), not
+    // the original cached fetch — this reflects whatever's actually about
+    // to be sent to POST /api/training/start.
+    const epochsEl = document.getElementById('cfg_training_num_train_epochs');
+    const epochs = epochsEl ? epochsEl.value : '?';
+
+    document.getElementById('lora-config-summary').innerHTML =
+        `Config: <strong>r=${r} · α=${alpha} · ${modules.length} modules · ${epochs} epochs · ${precision} · ${use4bit ? '4-bit NF4' : 'no quantization'}</strong>`;
+}
+
+async function launchTraining(event) {
+    event.preventDefault();
+
+    const pipelineType = document.getElementById('lora-pipeline-type').value;
+    const runId = document.getElementById('lora-run-id').value.trim();
+    const statusEl = document.getElementById('lora-status-text');
+
+    if (!runId) {
+        alert("No Gold Run ID selected — run the Data Pipeline for this pipeline type first, then reopen this tab.");
+        return;
+    }
+
+    const precision = document.getElementById('lora-precision').value; // 'bf16' | 'fp16' | 'fp32'
+
+    const overrides = {
+        model: {
+            model_id: document.getElementById('lora-model-id').value,
+            use_flash_attention_2: document.getElementById('lora-flash-attn').checked,
+        },
+        peft: {
+            lora_r: parseInt(document.getElementById('lora-rank').value, 10),
+            lora_alpha: parseInt(document.getElementById('lora-alpha').value, 10),
+            lora_dropout: parseInt(document.getElementById('lora-dropout').value, 10) / 100,
+            target_modules: collectLoraTargetModules(),
+            use_4bit: document.getElementById('lora-use-4bit').checked,
+        },
+        training: Object.assign(
+            {
+                gradient_checkpointing: document.getElementById('lora-gradient-checkpointing').checked,
+                bf16: precision === 'bf16',
+                fp16: precision === 'fp16',
+            },
+            collectLoraTrainingFields(pipelineType), // epochs, batch sizes, lr, warmup, eval/save cadence, etc.
+        ),
+    };
+
+    statusEl.innerHTML = "⏳ Validating & snapshotting config...";
+    statusEl.style.color = "#3b82f6";
+
+    try {
+        const res = await fetch(`/api/training/start/${pipelineType}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                run_id: runId,
+                environment: document.getElementById('lora-environment').value,
+                preset: loraSelectedPreset,
+                overrides,
+            }),
+        });
+        const data = await res.json();
+
+        if (data.status === "success") {
+            statusEl.innerHTML = `✅ Config validated & snapshotted → <code>${data.snapshot_path}</code>`;
+            statusEl.style.color = "#16a34a";
+            // Phase 3 will replace startTrainingSim() with real step/loss
+            // polling against the now-persisted snapshot — same tab switch,
+            // no frontend change needed when that lands.
+            switchTab('training');
+            startTrainingSim();
+        } else {
+            statusEl.innerHTML = "❌ " + data.message;
+            statusEl.style.color = "#dc2626";
+        }
+    } catch (err) {
+        statusEl.innerHTML = "❌ Connection failed: " + err.message;
+        statusEl.style.color = "#dc2626";
+    }
+}
 // ==========================================
 // 1. GESTION DES ONGLETS (NAVIGATION)
 // ==========================================
@@ -203,6 +609,14 @@ function switchTab(tabId) {
     if (selectedTab) {
         selectedTab.classList.add('active');
         selectedTab.style.display = 'block';
+    }
+
+    // NEW (Phase 2): hydrate the LoRA & Quantization form from the backend
+    // every time it's opened — same trigger point renderAdvancedConfig() uses
+    // for the Data Pipeline tab's pipeline-type dropdown, just fired on tab-open
+    // instead, since config.html has no dropdown wired at page-load time.
+    if (tabId === 'config') {
+        initLoraTab();
     }
 
     // 4. Highlight clicked button (kenu mawjoud)
