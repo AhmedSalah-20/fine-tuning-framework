@@ -2,6 +2,9 @@ import sys
 import io
 import base64
 import logging
+import asyncio
+import time
+import queue
 from pathlib import Path
 from datetime import datetime
 import yaml
@@ -14,7 +17,7 @@ from fastapi import FastAPI, UploadFile, Form, File, HTTPException, Request, Hea
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.templating import Jinja2Templates
-from fastapi.responses import RedirectResponse, JSONResponse
+from fastapi.responses import RedirectResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 from typing import Optional, Dict, Any
 
@@ -26,6 +29,12 @@ from src.pipelines.stt_pipeline import STTPipeline
 from src.pipelines.tts_pipeline import TTSPipeline
 from src.base.persistence import save_gold_dataset
 from src.base.config_manager import ConfigManager, LORA_PRESETS, ENVIRONMENT_PROFILES, AVAILABLE_TARGET_MODULES
+from src.base.training_runner import (
+    TrainingRunner,
+    get_active_runner,
+    set_active_runner,
+    STATUS_IDLE,
+)
 
 # ==========================================
 # 1. LOGGING & APP INITIALIZATION
@@ -749,46 +758,221 @@ async def get_training_status():
 
 @app.post("/api/training/start/{model_type}")
 async def start_training(model_type: str, request: TrainingStartRequest):
-    """CHANGED (Phase 2): was a no-body stub that just flipped training_state
-    and returned a canned message. Phase 2 scope stops short of actually
-    training (that's Phase 3, §6 roadmap): this now merges config + overrides,
-    applies the environment profile and/or named preset, VALIDATES by
-    constructing real LoraConfig/BitsAndBytesConfig objects (raises here on a
-    bad rank/target_modules combo — before any model download), and persists
-    the snapshot next to the run's Gold dataset. Phase 3 extends this same
-    handler to actually kick off a background training thread on top of the
-    now-validated, now-persisted config, so the frontend's fetch call won't
-    need to change shape when that lands."""
     global training_state
 
     if model_type not in _CONFIG_MAP:
-        return JSONResponse(status_code=400, content={"status": "error", "message": f"Unknown model type: {model_type}"})
+        return JSONResponse(status_code=400, content={
+            "status": "error",
+            "message": f"Unknown model type: {model_type}",
+        })
+
+    # 1) Garde-fou: un seul run actif à la fois (contrainte Phase 3, step 1).
+    active = get_active_runner()
+    if active is not None and active.is_running():
+        return JSONResponse(status_code=409, content={
+            "status": "error",
+            "message": "Un entraînement est déjà en cours. Arrête-le avant d'en lancer un autre.",
+            "active": active.status_dict(),
+        })
+
+    # 2) ===== Phase 2: merge + validate + snapshot =====
+    # Now grounded in the real config_manager.py you shared — no more guessing.
+    # Real differences from my last (flagged) attempt, in order:
+    #   - overrides go into the ConfigManager constructor, not a .merge() call
+    #     (there is no .merge()/.validate() method at all)
+    #   - apply_environment()/apply_preset() MUTATE the merged dict in place;
+    #     order matches the docstring's own usage example exactly
+    #   - "validation" IS build_lora_config()/build_quantization_config() —
+    #     they construct real peft.LoraConfig / BitsAndBytesConfig objects and
+    #     raise on a bad rank/target_modules combo; there's no separate call
+    #   - save_snapshot(run_id) takes no merged_config/environment args — it
+    #     reads self.merged() and self._environment internally, and already
+    #     returns a plain str path (os.path.join), not a Path
+    run_id = request.run_id
+    try:
+        manager = ConfigManager(model_type, _CONFIG_MAP[model_type], request.overrides)
+        manager.apply_environment(request.environment)
+        if request.preset:
+            manager.apply_preset(request.preset)
+        manager.build_lora_config()
+        manager.build_quantization_config()
+        merged_config = manager.merged()
+        snapshot_path = manager.save_snapshot(run_id)
+    except Exception as e:
+        logger.error(f"❌ Config validation error: {e}")
+        return JSONResponse(status_code=400, content={"status": "error", "message": str(e)})
+
+    # 3) ===== Phase 3 =====
+    runner = TrainingRunner(
+        model_type=model_type,
+        run_id=run_id,
+        config=merged_config,
+    )
+    set_active_runner(runner)
 
     try:
-        cm = ConfigManager(model_type, _CONFIG_MAP[model_type], request.overrides)
-        cm.apply_environment(request.environment)
-        if request.preset:
-            cm.apply_preset(request.preset)
+        runner.start()
+    except Exception as exc:
+        set_active_runner(None)
+        return JSONResponse(status_code=500, content={
+            "status": "error",
+            "message": f"Démarrage du thread impossible: {exc}",
+        })
 
-        cm.build_lora_config()          # raises if rank/target_modules invalid
-        cm.build_quantization_config()  # raises if bnb kwargs invalid
+    # On garde `training_state` en phase avec le runner (même forme qu'avant,
+    # pour ne rien casser côté frontend Phase 2).
+    training_state = {
+        "active": True,
+        "model_type": model_type,
+        "run_id": run_id,
+        "status": runner.status,
+        "started_at": runner.started_at,
+    }
 
-        snapshot_path = cm.save_snapshot(request.run_id)
-    except KeyError as e:
-        return JSONResponse(status_code=400, content={"status": "error", "message": str(e)})
-    except Exception as e:
-        logger.error(f"❌ Training config error ({model_type}): {e}")
-        return JSONResponse(status_code=400, content={"status": "error", "message": f"Invalid LoRA/quantization config: {e}"})
+    # script.js's launchTraining() (~line 564) checks `data.status === "success"`
+    # and reads `data.snapshot_path` — confirmed against your real frontend.
+    return JSONResponse(status_code=202, content={
+        "status": "success",
+        "message": "Entraînement lancé en arrière-plan.",
+        "run_id": run_id,
+        "snapshot_path": snapshot_path,
+        "stream_url": f"/api/training/stream/{model_type}",
+        "training_status": runner.status_dict(),
+    })
 
-    training_state["status"] = "configured"
-    training_state["model"] = model_type
 
+# --- utile pour débugger / polling de secours ---------------------------------
+@app.get("/api/training/status/{model_type}")
+async def training_status(model_type: str):
+    runner = get_active_runner()
+    if runner is None:
+        return {"status": STATUS_IDLE, "is_running": False, "model_type": model_type}
+    return runner.status_dict()
+
+
+# ==========================================
+# 10. PHASE 3 — SSE STREAM + STOP
+# ==========================================
+SSE_POLL_INTERVAL = 0.25    # secondes entre deux checks non-bloquants de la queue
+SSE_HEARTBEAT_EVERY = 15.0  # secondes d'inactivité avant un ping keep-alive
+
+
+def _sse_frame(event: str, data: dict) -> str:
+    """Formate un event SSE: id: <seq>\\nevent: <type>\\ndata: <json>\\n\\n.
+    Le `id:` est ce qui permet à EventSource de renvoyer automatiquement
+    Last-Event-ID s'il doit se reconnecter (coupure réseau, onglet en veille...)
+    — c'est le mécanisme "client qui se connecte en retard" demandé au Step 3,
+    géré nativement par le navigateur, pas seulement au premier chargement."""
+    payload = json.dumps(data, ensure_ascii=False)
+    seq = data.get("seq")
+    lines = [f"id: {seq}"] if seq is not None else []
+    lines += [f"event: {event}", f"data: {payload}"]
+    return "\n".join(lines) + "\n\n"
+
+
+@app.get("/api/training/stream/{model_type}")
+async def stream_training(model_type: str, request: Request):
+    """Step 3. NOTE sur le nom d'event SSE: CLAUDE.md §10.3 décrit
+    "event: log" générique, mais TrainingRunner.push() (Step 1) tague déjà
+    chaque frame avec son propre type sémantique (log/eval/status/gpu/error/
+    end...). Je fais passer CE type tel quel comme event: SSE plutôt que de
+    tout aplatir sous "log" — ça permet au frontend (Step 5) de faire
+    addEventListener('error', ...) séparément de addEventListener('log', ...).
+    Dis-le-moi si tu préfères coller au "event: log" générique du roadmap.
+    """
+    runner = get_active_runner()
+    if runner is None or runner.model_type != model_type:
+        return JSONResponse(status_code=404, content={
+            "status": "error",
+            "message": f"Aucun entraînement actif pour '{model_type}'.",
+        })
+
+    # Reconnexion: EventSource renvoie automatiquement Last-Event-ID quand la
+    # connexion tombe et se rouvre — on reprend juste après. ?after_seq= reste
+    # dispo pour tester à la main (curl, Postman...).
+    header_id = request.headers.get("last-event-id")
+    query_id = request.query_params.get("after_seq")
+    start_after = int(header_id or query_id or 0)
+
+    async def event_generator():
+        last_seq = start_after
+
+        # 1) Rejoue ce qui a été manqué avant l'ouverture de la connexion —
+        # utile pour un client qui ouvre l'onglet Training après coup, ou qui
+        # se reconnecte après une coupure.
+        for frame in runner.replay(last_seq):
+            yield _sse_frame(frame["event"], frame)
+            last_seq = frame["seq"]
+
+        # 2) Draine la queue live. get_nowait() est non-bloquant par nature —
+        # pas besoin de run_in_executor ici, contrairement à Queue.get(timeout=…)
+        # qui bloquerait la boucle asyncio.
+        last_activity = time.monotonic()
+        while True:
+            if await request.is_disconnected():
+                break
+            try:
+                frame = runner.queue.get_nowait()
+            except queue.Empty:
+                if not runner.is_running():
+                    # Le thread d'entraînement est fini ET la queue est vide
+                    # à cet instant précis: rien de plus ne sera jamais poussé.
+                    break
+                if time.monotonic() - last_activity > SSE_HEARTBEAT_EVERY:
+                    yield ": keep-alive\n\n"  # commentaire SSE, ignoré par EventSource
+                    last_activity = time.monotonic()
+                await asyncio.sleep(SSE_POLL_INTERVAL)
+                continue
+
+            last_activity = time.monotonic()
+            if frame is None:
+                # Sentinelle poussée par TrainingRunner._run() dans son
+                # `finally` — signe explicite de fin de run, pas juste "queue
+                # momentanément vide".
+                break
+            if frame["seq"] <= last_seq:
+                # Déjà renvoyé via replay() ci-dessus — history et queue
+                # contiennent tous les deux chaque frame (push() alimente les
+                # deux), donc sans ce filtre un client qui se connecte pendant
+                # un run déjà en cours verrait chaque frame deux fois.
+                continue
+            yield _sse_frame(frame["event"], frame)
+            last_seq = frame["seq"]
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",  # no-op sans nginx devant uvicorn, inoffensif
+        },
+    )
+
+
+@app.post("/api/training/stop/{model_type}")
+async def stop_training(model_type: str):
+    """Step 4. Ne fait QUE lever stop_event — TrainingProgressCallback.on_step_end
+    (déjà dans training_runner.py depuis le Step 1) est ce qui traduit ça en
+    control.should_training_stop = True côté HF Trainer, au step suivant."""
+    runner = get_active_runner()
+    if runner is None or runner.model_type != model_type:
+        return JSONResponse(status_code=404, content={
+            "status": "error",
+            "message": f"Aucun entraînement actif pour '{model_type}'.",
+        })
+    if not runner.is_running():
+        return JSONResponse(status_code=409, content={
+            "status": "error",
+            "message": "Cet entraînement est déjà terminé.",
+            "training_status": runner.status_dict(),
+        })
+
+    training_status_dict = runner.stop()
     return {
         "status": "success",
-        "run_id": request.run_id,
-        "snapshot_path": snapshot_path,
-        "config": cm.merged(),
-        "message": "Config validated and snapshotted. Real training kicks off in Phase 3.",
+        "message": "Stop demandé — arrêt à la fin du step courant.",
+        "training_status": training_status_dict,
     }
 
 

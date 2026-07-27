@@ -43,15 +43,61 @@
 
 from src.base.base_trainer import BaseTrainer
 
+import os
+import torch
+from dataclasses import dataclass
+from typing import Any, Dict, List, Union
+
 from transformers import (
     WhisperForConditionalGeneration,
     WhisperProcessor,
     Seq2SeqTrainer,
     Seq2SeqTrainingArguments,
-    DataCollatorForSeq2Seq,
 )
 
 import evaluate
+
+
+# =============================================================================
+# FIXED — crash réel: "You should supply an encoding... that includes
+# input_ids, but you provided ['labels']". DataCollatorForSeq2Seq est conçu
+# pour du texte->texte (attend input_ids) — il ne sait pas gérer
+# input_features (spectrogramme audio) + labels séparément, ce que Whisper
+# exige. Motif standard vérifié contre le blog officiel HF "Fine-Tune
+# Whisper For Multilingual ASR" (huggingface.co/blog/fine-tune-whisper) —
+# pas improvisé.
+# =============================================================================
+@dataclass
+class DataCollatorSpeechSeq2SeqWithPadding:
+    processor: Any
+    decoder_start_token_id: int
+
+    def __call__(self, features: List[Dict[str, Union[List[int], "torch.Tensor"]]]) -> Dict[str, "torch.Tensor"]:
+        # input_features: déjà à taille fixe (log-mel, 30s) — juste besoin
+        # d'être convertis en tenseurs batchés, pas de vrai padding ici.
+        # C'est le feature extractor qui gère ça, PAS le tokenizer.
+        input_features = [{"input_features": feature["input_features"]} for feature in features]
+        batch = self.processor.feature_extractor.pad(input_features, return_tensors="pt")
+
+        # labels: longueur variable — vrai padding nécessaire, via le
+        # tokenizer. Le wrap en {"input_ids": ...} est OBLIGATOIRE: c'est
+        # précisément le nom de clé que tokenizer.pad() exige — l'ancien
+        # DataCollatorForSeq2Seq ne faisait jamais ce wrap.
+        label_features = [{"input_ids": feature["labels"]} for feature in features]
+        labels_batch = self.processor.tokenizer.pad(label_features, return_tensors="pt")
+
+        # -100 = ignoré par la cross-entropy sur les positions de padding.
+        labels = labels_batch["input_ids"].masked_fill(labels_batch.attention_mask.ne(1), -100)
+
+        # Le decoder_start_token_id est déjà réinjecté automatiquement au
+        # forward pass — s'il a AUSSI été tokenizé en amont dans labels, on
+        # le retire ici pour éviter un double bos token.
+        if (labels[:, 0] == self.decoder_start_token_id).all().cpu().item():
+            labels = labels[:, 1:]
+
+        batch["labels"] = labels
+        return batch
+
 
 class STTTrainer(BaseTrainer):
     """Fine-tuning engine pour STT (Whisper) - hérite de BaseTrainer"""
@@ -61,23 +107,69 @@ class STTTrainer(BaseTrainer):
         self.processor = None
 
     def _lora_task_type(self):
-        # Existing choice, kept as-is — see file header note.
-        return "SEQ_2_SEQ_LM"
+        # FIXED — cause réelle du TypeError "WhisperForConditionalGeneration.
+        # forward() got an unexpected keyword argument 'input_ids'".
+        #
+        # Avec task_type="SEQ_2_SEQ_LM", PEFT wrappe le modèle dans
+        # PeftModelForSeq2SeqLM, dont le forward() fait littéralement:
+        #     return self.base_model(input_ids=input_ids, attention_mask=..., ...)
+        # Il passe donc input_ids= EXPLICITEMENT (même à None) — c'est correct
+        # pour du texte->texte (T5/BART: l'encodeur prend des input_ids), mais
+        # Whisper est speech->texte: son encodeur prend input_features
+        # (spectrogramme log-mel), et son forward() n'accepte pas input_ids
+        # du tout. D'où le TypeError.
+        #
+        # task_type=None -> PEFT utilise le PeftModel générique, dont le
+        # forward() est un simple passthrough (*args, **kwargs): seul ce qu'on
+        # envoie vraiment arrive au modèle. C'est ce que fait le notebook de
+        # référence PEFT pour Whisper (LoraConfig sans task_type) — caveat déjà
+        # documenté dans config_manager.py's LORA_TASK_TYPE, confirmé ici.
+        #
+        # ⚠️ Miroir nécessaire: LORA_TASK_TYPE["stt"] dans
+        # src/base/config_manager.py doit passer à None aussi, sinon la
+        # validation côté API et l'entraînement construisent deux LoraConfig
+        # différentes (exactement la classe de drift que §9 interdit).
+        return None
+
+    # ===================================
+    # NEW — même pattern que LLMTrainer._setup_environment(), qui n'avait
+    # jamais d'équivalent ici. expandable_segments:True aide l'allocateur CUDA
+    # à éviter les échecs d'allocation par fragmentation — plus sensible sur
+    # une carte 3 Go que sur une carte avec de la marge.
+    # ===================================
+    def _setup_environment(self):
+        os.environ["CUDA_VISIBLE_DEVICES"] = "0"
+        os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+        torch.cuda.empty_cache()
+        print(f"✅ GPU: {torch.cuda.get_device_name(0) if self.device == 'cuda' else 'CPU'}")
 
     # ===================================
     # load_model — NEW split out of __init__, see file header point 1
     # ===================================
     def load_model(self):
+        self._setup_environment()
         model_cfg = self.config["model"]
         print(f"📥 Chargement: {model_cfg['model_id']}")
 
         quant_cfg = self.build_quantization_config()
+
+        # FIXED — crash réel confirmé par le traceback: passer
+        # attn_implementation=None EXPLICITEMENT (l'ancien ternaire) fait
+        # planter WhisperForConditionalGeneration.__init__() sur ta version de
+        # transformers — "unexpected keyword argument 'attn_implementation'".
+        # Motif connu, pas spécifique à ce projet (mêmes symptômes sur
+        # LlamaForCausalLM/LlavaLlamaForCausalLM selon la version installée —
+        # cf. CLAUDE.md §2: transformers/peft/trl jamais pinnés). Le kwarg
+        # n'est problématique QUE quand il est présent, valeur None comprise
+        # — donc on ne le construit plus du tout si Flash Attention n'est pas
+        # demandé, au lieu de le passer explicitement à None.
+        from_pretrained_kwargs = {"quantization_config": quant_cfg}
+        if model_cfg.get("use_flash_attention_2"):
+            from_pretrained_kwargs["attn_implementation"] = "flash_attention_2"
+
         self.model = WhisperForConditionalGeneration.from_pretrained(
             model_cfg["model_id"],
-            quantization_config=quant_cfg,
-            # NEW: model.use_flash_attention_2 wasn't in stt_config.yaml at
-            # all before this pass — see the yaml diff.
-            attn_implementation="flash_attention_2" if model_cfg.get("use_flash_attention_2") else None,
+            **from_pretrained_kwargs,
         )
 
         self.processor = WhisperProcessor.from_pretrained(
@@ -141,12 +233,27 @@ class STTTrainer(BaseTrainer):
             load_best_model_at_end=True,
             metric_for_best_model="wer",
             greater_is_better=False,
+            # FIXED — vraie cause du KeyError: 'input_features'. Le dataset
+            # Gold est correct (vérifié: input_features + labels bien présents
+            # sur disque). Mais Trainer, avec remove_unused_columns=True (le
+            # défaut, jamais désactivé ici — contrairement à llm_trainer.py
+            # qui l'a déjà), inspecte la signature forward() du modèle pour
+            # décider quelles colonnes garder. Une fois le modèle wrappé LoRA
+            # (PeftModel), cette introspection ne voit plus une signature
+            # nommée proprement — donc Trainer ne peut plus confirmer que
+            # input_features est utilisé, et le retire AVANT même que le
+            # collator le voie. Motif confirmé par le forum HF officiel
+            # (RemoveColumnsCollator), pas une supposition isolée.
+            remove_unused_columns=False,
             # NEW: wasn't set at all before — training.gradient_checkpointing
             # wasn't in stt_config.yaml either, see the yaml diff.
             gradient_checkpointing=bool(train_cfg.get("gradient_checkpointing", True)),
         )
 
-        data_collator = DataCollatorForSeq2Seq(tokenizer=self.processor.tokenizer, model=self.model)
+        data_collator = DataCollatorSpeechSeq2SeqWithPadding(
+            processor=self.processor,
+            decoder_start_token_id=self.model.config.decoder_start_token_id,
+        )
 
         trainer = Seq2SeqTrainer(
             model=self.model,
@@ -155,6 +262,7 @@ class STTTrainer(BaseTrainer):
             eval_dataset=eval_dataset,
             data_collator=data_collator,
             compute_metrics=self.compute_metrics,
+            callbacks=getattr(self, "callbacks", None) or None,   # <-- Phase 3
         )
 
         trainer.train()

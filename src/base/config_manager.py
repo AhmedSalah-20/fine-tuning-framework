@@ -111,7 +111,7 @@ LORA_PRESETS: dict[str, dict[str, dict[str, Any]]] = {
 # oddly after LoRA-wrapping).
 LORA_TASK_TYPE: dict[str, Optional[str]] = {
     "llm": "CAUSAL_LM",
-    "stt": "SEQ_2_SEQ_LM",
+    "stt": None,
     "tts": None,
 }
 

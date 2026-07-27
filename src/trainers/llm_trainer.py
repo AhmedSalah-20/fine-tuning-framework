@@ -134,6 +134,7 @@ class LLMTrainer(BaseTrainer):
             eval_dataset=eval_dataset,
             peft_config=lora_config,
             args=training_args,
+            callbacks=getattr(self, "callbacks", None) or None,   # <-- Phase 3
         )
 
         print("🚀 Training...")

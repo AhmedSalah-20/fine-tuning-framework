@@ -8,7 +8,7 @@ dataset:
   text_column: "transcript"
   # Duration filtering
   min_duration: 1.0
-  max_duration: 20.0
+  max_duration: 10.0
 
   # JDID: audio_base_dir (Point 1) — ken testa3mel source local (jsonl/csv/parquet)
   # w l'audio column feha ken sma el fichier ("0001.wav") mahich chemin kmel,
@@ -94,13 +94,13 @@ training:
   output_dir: "./outputs/whisper-ar"
 
 
-  num_train_epochs: 3
+  num_train_epochs: 1
 
 
-  per_device_train_batch_size: 2
+  per_device_train_batch_size: 1
 
 
-  per_device_eval_batch_size: 2
+  per_device_eval_batch_size: 1
 
 
   gradient_accumulation_steps: 8

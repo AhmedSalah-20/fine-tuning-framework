@@ -548,6 +548,25 @@ async function launchTraining(event) {
     statusEl.innerHTML = "⏳ Validating & snapshotting config...";
     statusEl.style.color = "#3b82f6";
 
+    // Capturé ici plutôt que re-interrogé depuis startRealTrainingStream():
+    // ces valeurs sont déjà réunies dans `overrides` à cet instant précis,
+    // pas besoin de deviner les id des champs de collectLoraTrainingFields().
+    // SEULE incertitude: `num_train_epochs` comme clé exacte retournée par
+    // collectLoraTrainingFields() — pas vu cette fonction, inféré du fait que
+    // TRAINING_SCHEMA rend les vrais noms de clé yaml (CLAUDE.md §6). Dégrade
+    // proprement si faux: "Epoch 2" au lieu de planter sur "Epoch 2 / undefined".
+    currentRunMeta = {
+        run_id: runId,
+        model_id: overrides.model.model_id,
+        environment: document.getElementById('lora-environment').value,
+        precision,
+        lora_r: overrides.peft.lora_r,
+        lora_alpha: overrides.peft.lora_alpha,
+        use_4bit: overrides.peft.use_4bit,
+        num_train_epochs: overrides.training.num_train_epochs,
+        gpu_device: null,   // rempli plus tard par le 1er event `gpu`, pas connu avant l'entraînement
+    };
+
     try {
         const res = await fetch(`/api/training/start/${pipelineType}`, {
             method: "POST",
@@ -564,11 +583,9 @@ async function launchTraining(event) {
         if (data.status === "success") {
             statusEl.innerHTML = `✅ Config validated & snapshotted → <code>${data.snapshot_path}</code>`;
             statusEl.style.color = "#16a34a";
-            // Phase 3 will replace startTrainingSim() with real step/loss
-            // polling against the now-persisted snapshot — same tab switch,
-            // no frontend change needed when that lands.
+            // Phase 3, Step 5: real stream instead of the setInterval mock.
             switchTab('training');
-            startTrainingSim();
+            startRealTrainingStream(pipelineType);
         } else {
             statusEl.innerHTML = "❌ " + data.message;
             statusEl.style.color = "#dc2626";
@@ -658,7 +675,6 @@ function updatePlaceholder() {
 // 2. SIMULATION DE L'ENTRAÎNEMENT (COURBES CHART.JS)
 // ==========================================
 let lossChart, valChart;
-let trainingSimInterval;
 
 // Initialiser les graphiques Chart.js
 function initCharts() {
@@ -666,26 +682,35 @@ function initCharts() {
     const ctxVal = document.getElementById('valChart').getContext('2d');
 
     // Chart de la Loss d'entraînement
+    // FIXED: les tableaux labels/data étaient des données MOCK en dur (restes
+    // du simulateur) — ratés lors du passage "zéro donnée statique". Vides
+    // maintenant: startRealTrainingStream() les remplit avec du vrai.
     lossChart = new Chart(ctxLoss, {
         type: 'line',
         data: {
-            labels: [0, 50, 100, 150, 200, 250, 300, 350, 400, 450, 500, 550],
+            labels: [],
             datasets: [{
                 label: 'Training Loss',
-                data: [3.5, 2.8, 2.4, 2.1, 1.8, 1.5, 1.4, 1.3, 1.25, 1.2, 1.15, 2.5],
+                data: [],
                 borderColor: '#ED1C24',
                 borderWidth: 2,
-                pointRadius: 0,
+                pointRadius: 3,   // FIXED: était 0 -> un run court (6 points) restait invisible
                 tension: 0.4
             }]
         },
         options: {
             responsive: true,
-            maintainAspectRatio: false,
+            // FIXED: maintainAspectRatio:false + conteneur sans hauteur = canvas
+            // qui s'étire à l'infini (les cards géantes dans l'UI). aspectRatio
+            // borne la hauteur sans toucher au CSS.
+            maintainAspectRatio: true,
+            aspectRatio: 2,
             plugins: { legend: { display: false } },
             scales: {
-                y: { min: 1.2, max: 3.6, grid: { color: '#E2E8F0' } },
-                x: { grid: { display: false } }
+                // FIXED: y était figé min:1.2 max:3.6 (échelle du mock). Tes
+                // vraies loss (1.25-1.67) s'écrasaient tout en bas. Auto-scale.
+                y: { grid: { color: '#E2E8F0' } },
+                x: { grid: { display: false }, title: { display: true, text: 'step' } }
             }
         }
     });
@@ -694,82 +719,423 @@ function initCharts() {
     valChart = new Chart(ctxVal, {
         type: 'line',
         data: {
-            labels: [0, 50, 100, 150, 200, 250, 300, 350, 400, 450, 500, 550],
+            labels: [],
             datasets: [
                 {
                     label: 'Val Loss',
-                    data: [3.9, 3.2, 2.8, 2.5, 2.3, 2.1, 1.9, 1.7, 1.6, 1.5, 1.4, 1.35],
+                    data: [],
                     borderColor: '#3B82F6',
                     borderWidth: 2,
-                    pointRadius: 0,
-                    tension: 0.4
+                    pointRadius: 3,
+                    tension: 0.4,
+                    yAxisID: 'y'
                 },
                 {
                     label: 'Learning Rate',
-                    data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], // Ligne pointillée bas
+                    data: [],
                     borderColor: '#8B5CF6',
                     borderWidth: 2,
                     borderDash: [5, 5],
-                    pointRadius: 0
+                    pointRadius: 3,
+                    // FIXED: le LR (~1e-5) et l'eval_loss (~1.3) partageaient le
+                    // MÊME axe -> le LR était une ligne plate collée à zéro,
+                    // illisible. Axe secondaire à droite, avec sa propre échelle.
+                    yAxisID: 'y1'
                 }
             ]
         },
         options: {
             responsive: true,
-            maintainAspectRatio: false,
-            plugins: { legend: { display: false } },
+            maintainAspectRatio: true,
+            aspectRatio: 2,
+            plugins: { legend: { display: true, labels: { boxWidth: 12, font: { size: 10 } } } },
             scales: {
-                y: { min: -1.3, max: 3.9, grid: { color: '#E2E8F0' } },
-                x: { grid: { display: false } }
+                y: { position: 'left', grid: { color: '#E2E8F0' },
+                     title: { display: true, text: 'eval_loss' } },
+                y1: { position: 'right', grid: { drawOnChartArea: false },
+                      title: { display: true, text: 'learning rate' } },
+                x: { grid: { display: false }, title: { display: true, text: 'step' } }
             }
         }
     });
 }
 
-function startTrainingSim() {
-    if(lossChart) lossChart.destroy();
-    if(valChart) valChart.destroy();
+// ==========================================
+// 2bis. PHASE 3 STEP 5 — VRAI STREAM
+// ==========================================
+let trainingEventSource = null;
+let activeStreamModelType = null;
+let lastKnownLR = null;   // rafraîchi à chaque `log`, échantillonné dans valChart à chaque `eval`
+let firstStepSeen = false;   // conditionne la transition de phase loading -> training
+let currentRunMeta = {   // capturé au moment du lancement (launchTraining) + complété par le 1er event `gpu`
+    run_id: null, model_id: null, environment: null, precision: null,
+    lora_r: null, lora_alpha: null, use_4bit: null, num_train_epochs: null, gpu_device: null,
+};
+let streamConnectTime = null;   // Date.now() au lancement du stream -> alimente le timer ELAPSED
+let trainStartTime = null;      // Date.now() au 1er `log` (pas au 1er event) -> alimente STEPS/SEC, exclut le temps de download
+let elapsedTimerHandle = null;  // setInterval handle
+
+function startRealTrainingStream(modelType) {
+    if (trainingEventSource) {
+        trainingEventSource.close();
+    }
+    activeStreamModelType = modelType;
+    lastKnownLR = null;
+    firstStepSeen = false;
+    trainStartTime = null;
+    setTrainingPhase('Connecting to training stream...');
+
+    hydrateRunHeader();
+    startElapsedTimer();
+
+    // Repart de zéro à chaque nouveau run — sinon un ancien step/loss/pct
+    // resterait affiché avant que la première vraie frame n'arrive.
+    document.getElementById('current-step').innerText = '0';
+    document.getElementById('max-steps-text').innerText = '—';
+    document.getElementById('epoch-text').innerText = '—';
+    document.getElementById('current-loss').innerText = '—';
+    document.getElementById('chart-loss-badge').innerText = '—';
+    document.getElementById('steps-per-sec-text').innerText = '—';
+    document.getElementById('eta-text').innerText = '—';
+    document.getElementById('prog-pct').innerText = '0%';
+    document.getElementById('main-prog-bar').style.width = '0%';
+
+    // Charts à vide pour les vraies données — pas la fausse courbe pré-remplie
+    // du mock. Même pattern destroy()+initCharts() que startTrainingSim().
+    if (lossChart) lossChart.destroy();
+    if (valChart) valChart.destroy();
     initCharts();
+    lossChart.data.labels = [];
+    lossChart.data.datasets[0].data = [];
+    valChart.data.labels = [];
+    valChart.data.datasets[0].data = [];
+    valChart.data.datasets[1].data = [];
+    lossChart.update();
+    valChart.update();
 
-    let step = 127;
-    let maxSteps = 500;
-    let loss = 1.4087;
-
-    clearInterval(trainingSimInterval);
     const consoleBox = document.getElementById('term-console');
-    
-    trainingSimInterval = setInterval(() => {
-        step += 2;
-        loss = (loss - 0.005) + (Math.random() * 0.02 - 0.01);
-        if(loss < 1.1) loss = 1.1 + Math.random() * 0.1;
-        
-        const pct = ((step / maxSteps) * 100).toFixed(1);
+    if (consoleBox) consoleBox.innerHTML = '';
+    resetStopButton();
 
-        // Update UI
-        if(step <= maxSteps) {
-            document.getElementById('current-step').innerText = step;
-            document.getElementById('current-loss').innerText = loss.toFixed(4);
-            document.getElementById('chart-loss-badge').innerText = loss.toFixed(4);
-            document.getElementById('prog-pct').innerText = pct + '%';
-            document.getElementById('main-prog-bar').style.width = pct + '%';
+    trainingEventSource = new EventSource(`/api/training/stream/${modelType}`);
 
-            // Add console log
-            const now = new Date();
-            const timeStr = now.toTimeString().split(' ')[0];
-            const newLog = document.createElement('div');
-            newLog.className = 'highlight';
-            newLog.innerText = `[${timeStr}] [STEP ${step}] loss=${loss.toFixed(4)} | grad_norm=0.790 | lr=1.87e-4`;
-            
-            // Retirer l'ancien highlight
-            const prev = consoleBox.querySelectorAll('.highlight');
-            prev.forEach(el => el.classList.remove('highlight'));
-            
-            consoleBox.appendChild(newLog);
-            consoleBox.scrollTop = consoleBox.scrollHeight;
-        } else {
-            clearInterval(trainingSimInterval);
+    // 'open' = la connexion HTTP est établie (avant même la première frame de
+    // données) — c'est le signal le plus rapide possible pour "on est connecté".
+    // Garde contre firstStepSeen: 'open' refire aussi sur une RECONNEXION
+    // automatique d'EventSource après une coupure réseau EN PLEIN milieu d'un
+    // training déjà avancé — sans cette garde, le texte reviendrait à
+    // "Downloading..." alors que l'entraînement tourne depuis 10 minutes.
+    trainingEventSource.addEventListener('open', () => {
+        if (!firstStepSeen) {
+            setTrainingPhase('Downloading model weights & initializing...');
         }
-    }, 2000);
+    });
+
+    // CORRECTIF: le serveur envoie la frame ENTIÈRE ({seq,event,ts,run_id,
+    // model_type,data:{...}}), pas seulement son .data — _sse_frame() sérialise
+    // tout le frame pour pouvoir en extraire seq pour le id: SSE. Sans le
+    // ".data" ici, chaque handler recevait l'enveloppe au lieu du payload et
+    // AUCUN champ (data.step, data.loss, data.status, data.cuda...) n'a jamais
+    // matché — c'est la cause du "frozen UI", indépendante des 3 pistes
+    // évoquées avant (download en cours / JS caché / éléments jamais câblés).
+    trainingEventSource.addEventListener('log', (e) => onTrainingLog(JSON.parse(e.data).data));
+    trainingEventSource.addEventListener('eval', (e) => onTrainingEval(JSON.parse(e.data).data));
+    trainingEventSource.addEventListener('status', (e) => onTrainingStatus(JSON.parse(e.data).data));
+    trainingEventSource.addEventListener('gpu', (e) => onTrainingGpu(JSON.parse(e.data).data));
+    trainingEventSource.addEventListener('end', (e) => onTrainingEnd(JSON.parse(e.data).data));
+    // FIXED: 'train_end' était câblé sur onTrainingEnd — deux bugs d'un coup.
+    // (1) son payload (TrainingProgressCallback.on_train_end) n'a PAS de champ
+    //     `status` -> `Training ${data.status}.` affichait "Training undefined."
+    // (2) il n'est PAS terminal: la boucle HF est finie, mais _save_adapter(),
+    //     _write_result_file() et le statut final arrivent APRÈS. En fermant
+    //     l'EventSource ici, on ratait status:saving, l'event `saved`, le
+    //     statut final ET le vrai `end` (celui qui porte status + duration_s).
+    // Seul `end`, poussé dans le finally de _run(), est terminal.
+    trainingEventSource.addEventListener('train_end', (e) => {
+        const d = JSON.parse(e.data).data;
+        const best = d.best_metric != null ? ` · best_metric=${d.best_metric}` : '';
+        logToConsole(`[TRAIN_END] boucle terminée au step ${d.step}${best}`);
+        setTrainingPhase('Training loop finished — saving adapter...');
+    });
+
+    // IMPORTANT: 'error' est un nom réservé du navigateur (coupure de connexion
+    // EventSource native) ET le nom qu'on a choisi pour la vraie frame serveur
+    // `event: error`. Les deux arrivent sous le MÊME listener ici. On les
+    // distingue par e.data: une vraie frame serveur est un MessageEvent (a
+    // .data), une coupure réseau est un Event brut (.data === undefined).
+    // Sans cette distinction, JSON.parse(undefined) plante le handler pile
+    // au moment où EventSource essaie de se reconnecter tout seul.
+    trainingEventSource.addEventListener('error', (e) => {
+        if (e.data) {
+            onTrainingError(JSON.parse(e.data).data);
+        } else {
+            logToConsole('Stream connection interrupted — retrying...');
+        }
+    });
+
+    // Pas demandés explicitement mais poussés par TrainingRunner — affichés
+    // dans la console pour ne rien perdre silencieusement.
+    ['start', 'dataset', 'saved', 'warning', 'stop_requested', 'stopping'].forEach((evt) => {
+        trainingEventSource.addEventListener(evt, (e) => {
+            const data = JSON.parse(e.data).data;
+            logToConsole(`[${evt.toUpperCase()}] ${data.message || JSON.stringify(data)}`);
+            if (evt === 'stop_requested' || evt === 'stopping') {
+                setStopButtonState('stopping');
+            }
+        });
+    });
+}
+
+function onTrainingLog(data) {
+    if (!firstStepSeen) {
+        firstStepSeen = true;
+        trainStartTime = Date.now();   // démarre APRÈS le download — steps/sec ne compte que le vrai temps d'entraînement
+        setTrainingPhase('Training in progress...');
+    }
+
+    if (typeof data.step === 'number') {
+        document.getElementById('current-step').innerText = data.step;
+    }
+    if (typeof data.max_steps === 'number' && data.max_steps > 0) {
+        document.getElementById('max-steps-text').innerText = data.max_steps;
+    }
+    if (typeof data.epoch === 'number') {
+        const epochNum = Math.floor(data.epoch) + 1;
+        const total = currentRunMeta.num_train_epochs;
+        // Dégrade proprement si num_train_epochs est absent/faux plutôt que
+        // d'afficher "Epoch 2 / undefined" (voir la note sur cette clé plus haut).
+        document.getElementById('epoch-text').innerText = `Epoch ${epochNum}${total ? ' / ' + total : ''}`;
+    }
+    if (typeof data.loss === 'number') {
+        document.getElementById('current-loss').innerText = data.loss.toFixed(4);
+        document.getElementById('chart-loss-badge').innerText = data.loss.toFixed(4);
+        lossChart.data.labels.push(data.step);
+        lossChart.data.datasets[0].data.push(data.loss);
+        lossChart.update('none');   // 'none' = pas d'animation à chaque point, plus fluide en live
+    }
+    if (typeof data.learning_rate === 'number') {
+        lastKnownLR = data.learning_rate;
+    }
+    if (data.pct !== null && data.pct !== undefined) {
+        document.getElementById('prog-pct').innerText = data.pct + '%';
+        document.getElementById('main-prog-bar').style.width = data.pct + '%';
+    }
+
+    updateStepsAndEta(data);
+
+    const parts = [`STEP ${data.step}`];
+    if (typeof data.loss === 'number') parts.push(`loss=${data.loss.toFixed(4)}`);
+    if (typeof data.learning_rate === 'number') parts.push(`lr=${data.learning_rate.toExponential(2)}`);
+    logToConsole(`[${parts.join(' | ')}]`, true);
+}
+
+function onTrainingEval(data) {
+    // eval_loss alimente valChart's dataset 0 ("Val Loss"); on échantillonne
+    // le dernier learning_rate connu (venu des events `log`) dans le dataset 1
+    // ("Learning Rate") au même point x — log et eval n'arrivent pas au même
+    // pas (logging_steps != eval_steps), donc pas de labels partagés possible
+    // entre lossChart et valChart ici, chacun garde son propre axe.
+    if (typeof data.eval_loss === 'number') {
+        valChart.data.labels.push(data.step);
+        valChart.data.datasets[0].data.push(data.eval_loss);
+        valChart.data.datasets[1].data.push(lastKnownLR ?? 0);
+        valChart.update('none');
+    }
+
+    const parts = [`EVAL step=${data.step}`];
+    if (typeof data.eval_loss === 'number') parts.push(`eval_loss=${data.eval_loss.toFixed(4)}`);
+    if (typeof data.eval_wer === 'number') parts.push(`wer=${data.eval_wer.toFixed(4)}`);
+    logToConsole(`[${parts.join(' | ')}]`, true);
+}
+
+function onTrainingStatus(data) {
+    logToConsole(`[STATUS] ${data.status}${data.error ? ' — ' + data.error : ''}`);
+    if (data.status === 'loading_model' && !firstStepSeen) {
+        setTrainingPhase('Downloading model weights & initializing...');
+    } else if (data.status === 'saving') {
+        setTrainingPhase('Saving model checkpoint...');
+    }
+    const dot = document.querySelector('#page-training .status-dot');
+    if (dot) {
+        dot.classList.toggle('pulsing', !['completed', 'stopped', 'error'].includes(data.status));
+    }
+}
+
+function onTrainingGpu(data) {
+    if (data.cuda) {
+        if (!currentRunMeta.gpu_device) {
+            currentRunMeta.gpu_device = data.device;   // 1ère fois qu'on connaît le VRAI GPU détecté (torch.cuda.get_device_name)
+            hydrateRunHeader();                         // rafraîchit la ligne modèle/config avec le nom réel, plus "Local"/"Kaggle" générique
+        }
+        logToConsole(`[GPU] ${data.label}: ${data.allocated_mb} MB used / ${data.total_mb} MB total (${data.device})`);
+    }
+}
+
+function onTrainingError(data) {
+    stopElapsedTimer();
+    logToConsole(`ERROR: ${data.error}`);
+    // Le backend envoyait déjà `data.traceback` depuis le Step 1 — jamais
+    // affiché nulle part jusqu'ici. Découpé ligne par ligne pour que la stack
+    // trace reste lisible dans la console au lieu d'un seul bloc collé.
+    if (data.traceback) {
+        data.traceback.split('\n').forEach((line) => {
+            if (line.trim()) logToConsole(line);
+        });
+    }
+    setTrainingPhase('Training failed — see console below');
+    // 'ended', pas 'idle': le thread est mort, cliquer Stop ferait un 409.
+    setStopButtonState('ended');
+    const dot = document.querySelector('#page-training .status-dot');
+    if (dot) dot.classList.remove('pulsing');
+}
+
+function onTrainingEnd(data) {
+    stopElapsedTimer();
+    logToConsole(`Finished — status=${data.status}${data.duration_s ? ' (' + Math.round(data.duration_s) + 's)' : ''}`);
+    setTrainingPhase(data.status === 'completed' ? 'Training complete.' : `Training ${data.status}.`);
+    // Ferme explicitement — sinon EventSource considère toute fermeture
+    // (même propre, côté serveur) comme une coupure et tente de se
+    // reconnecter tout seul après ~3s, en boucle, contre un run déjà fini.
+    if (trainingEventSource) {
+        trainingEventSource.close();
+        trainingEventSource = null;
+    }
+    // Même raisonnement que onTrainingError: complété OU stoppé, le thread
+    // n'existe plus — 'idle' rendait le bouton cliquable pour rien (même 409).
+    setStopButtonState('ended');
+    const dot = document.querySelector('#page-training .status-dot');
+    if (dot) dot.classList.remove('pulsing');
+}
+
+function setTrainingPhase(text) {
+    const el = document.getElementById('training-phase-text');
+    if (el) el.innerText = text;
+}
+
+// ---- Header hydration (run id / model / LoRA / precision / hardware) ----
+function hydrateRunHeader() {
+    const runIdEl = document.getElementById('run-id-text');
+    if (runIdEl) runIdEl.innerText = currentRunMeta.run_id || '—';
+
+    const consoleRunIdEl = document.getElementById('console-run-id-text');
+    if (consoleRunIdEl) consoleRunIdEl.innerText = currentRunMeta.run_id || '—';
+
+    const configEl = document.getElementById('model-config-text');
+    if (configEl) {
+        const parts = [];
+        if (currentRunMeta.model_id) parts.push(currentRunMeta.model_id);
+        if (currentRunMeta.lora_r != null && currentRunMeta.lora_alpha != null) {
+            parts.push(`LoRA r=${currentRunMeta.lora_r} α=${currentRunMeta.lora_alpha}`);
+        }
+        parts.push(currentRunMeta.use_4bit ? 'NF4 4-bit' : 'no quantization');
+        if (currentRunMeta.precision) parts.push(currentRunMeta.precision);
+        // GPU réel (du 1er event `gpu`) dès qu'on l'a; sinon fallback générique
+        // sur l'environnement choisi au lancement — jamais "Kaggle T4" en dur.
+        parts.push(currentRunMeta.gpu_device || (currentRunMeta.environment === 'kaggle' ? 'Kaggle' : 'Local'));
+        configEl.innerText = parts.filter(Boolean).join(' · ');
+    }
+}
+
+// ---- Elapsed timer (vrai setInterval, indépendant des frames SSE) ----
+function startElapsedTimer() {
+    stopElapsedTimer();
+    streamConnectTime = Date.now();
+    const el = document.getElementById('elapsed-text');
+    if (el) el.innerText = '0s';
+    elapsedTimerHandle = setInterval(() => {
+        const liveEl = document.getElementById('elapsed-text');
+        if (liveEl) liveEl.innerText = formatDuration((Date.now() - streamConnectTime) / 1000);
+    }, 1000);
+}
+
+function stopElapsedTimer() {
+    if (elapsedTimerHandle) {
+        clearInterval(elapsedTimerHandle);
+        elapsedTimerHandle = null;
+    }
+}
+
+// ---- Steps/sec + ETA — recalculés à chaque `log`, formule demandée:
+// (total_steps - current_step) / steps_per_sec ----
+function updateStepsAndEta(data) {
+    if (!trainStartTime || typeof data.step !== 'number' || data.step <= 0) return;
+
+    const elapsedTrainSec = (Date.now() - trainStartTime) / 1000;
+    const stepsPerSec = elapsedTrainSec > 0 ? data.step / elapsedTrainSec : 0;
+
+    const stepsEl = document.getElementById('steps-per-sec-text');
+    if (stepsEl) stepsEl.innerText = stepsPerSec > 0 ? stepsPerSec.toFixed(2) : '—';
+
+    const etaEl = document.getElementById('eta-text');
+    if (!etaEl) return;
+    if (stepsPerSec > 0 && typeof data.max_steps === 'number' && data.max_steps > data.step) {
+        const etaSeconds = (data.max_steps - data.step) / stepsPerSec;
+        etaEl.innerText = '~' + formatDuration(etaSeconds);
+    } else {
+        etaEl.innerText = '—';
+    }
+}
+
+function formatDuration(totalSeconds) {
+    if (!isFinite(totalSeconds) || totalSeconds < 0) return '—';
+    const m = Math.floor(totalSeconds / 60);
+    const s = Math.round(totalSeconds % 60);
+    return m === 0 ? `${s}s` : `${m}m ${s}s`;
+}
+
+function logToConsole(text, highlight) {
+    const consoleBox = document.getElementById('term-console');
+    if (!consoleBox) return;
+    const timeStr = new Date().toTimeString().split(' ')[0];
+    const line = document.createElement('div');
+    if (highlight) {
+        consoleBox.querySelectorAll('.highlight').forEach((el) => el.classList.remove('highlight'));
+        line.className = 'highlight';
+    }
+    line.innerText = `[${timeStr}] ${text}`;
+    consoleBox.appendChild(line);
+    consoleBox.scrollTop = consoleBox.scrollHeight;
+}
+
+// ---- Stop button (Step 4 wiring) ----
+function stopTraining() {
+    if (!activeStreamModelType) return;
+    setStopButtonState('stopping');
+
+    fetch(`/api/training/stop/${activeStreamModelType}`, { method: 'POST' })
+        .then((res) => res.json())
+        .then((data) => {
+            if (data.status !== 'success') {
+                logToConsole(`Stop request failed: ${data.message}`);
+                setStopButtonState('idle');   // échec net -> on laisse réessayer
+            }
+            // Succès -> on RESTE en 'stopping'. C'est l'event `end`, quand
+            // l'arrêt est réellement effectif au step suivant, qui repasse
+            // le bouton à 'idle' — pas cette réponse HTTP elle-même.
+        })
+        .catch((err) => {
+            logToConsole(`Stop request error: ${err.message}`);
+            setStopButtonState('idle');
+        });
+}
+
+function setStopButtonState(state) {
+    const btn = document.getElementById('stop-training-btn');
+    if (!btn) return;
+    if (state === 'stopping') {
+        btn.disabled = true;
+        btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Stopping...';
+    } else if (state === 'ended') {
+        btn.disabled = true;
+        btn.innerHTML = '<i class="fas fa-stop"></i> Training Ended';
+    } else {
+        btn.disabled = false;
+        btn.innerHTML = '<i class="fas fa-stop"></i> Stop Training';
+    }
+}
+
+function resetStopButton() {
+    setStopButtonState('idle');
 }
 
 // Initialisation au chargement
