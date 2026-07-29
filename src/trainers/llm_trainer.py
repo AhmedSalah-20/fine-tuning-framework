@@ -54,16 +54,24 @@ class LLMTrainer(BaseTrainer):
         # quantizing anyway.
         bnb_config = self.build_quantization_config()
 
+        # FIXED 2026-07-28 — même correctif défensif que stt_trainer.py: on ne
+        # construit le kwarg attn_implementation QUE s'il est demandé, au lieu
+        # de le passer explicitement à None. Sur Whisper ce motif provoquait un
+        # TypeError dur; AutoModelForCausalLM le tolère aujourd'hui, mais ça
+        # dépend de la version de transformers (jamais pinnée, CLAUDE.md §2) —
+        # autant ne pas laisser une deuxième occurrence de la même mine.
+        from_pretrained_kwargs = {
+            "quantization_config": bnb_config,
+            "device_map": {"": 0},
+            "torch_dtype": torch.float16,
+            "trust_remote_code": model_cfg.get("trust_remote_code", True),
+        }
+        if model_cfg.get("use_flash_attention_2"):
+            from_pretrained_kwargs["attn_implementation"] = "flash_attention_2"
+
         self.model = AutoModelForCausalLM.from_pretrained(
             model_cfg["model_id"],
-            quantization_config=bnb_config,
-            device_map={"": 0},
-            torch_dtype=torch.float16,
-            trust_remote_code=model_cfg.get("trust_remote_code", True),
-            # NEW: model.use_flash_attention_2 has existed in llm_config.yaml
-            # since Phase 1 but was never actually read anywhere — a dead
-            # config key. Wired now.
-            attn_implementation="flash_attention_2" if model_cfg.get("use_flash_attention_2") else None,
+            **from_pretrained_kwargs,
         )
 
         self.tokenizer = AutoTokenizer.from_pretrained(model_cfg["model_id"])
@@ -98,7 +106,29 @@ class LLMTrainer(BaseTrainer):
             # in the yaml if so.
             fp16=bool(train_cfg.get("fp16", False)),
             bf16=bool(train_cfg.get("bf16", False)),
-            eval_strategy="steps",
+            # FIXED 2026-07-28 — était `eval_strategy="steps"`, en dur, ET sous
+            # un nom différent de stt_trainer.py. `eval_strategy` n'existe
+            # qu'à partir de transformers 4.41; `evaluation_strategy` marche
+            # avant ET après (déprécié seulement). stt_trainer.py utilise
+            # `evaluation_strategy` et a tourné pour de vrai sur ta version
+            # installée — donc c'est la seule des deux orthographes qui est
+            # PROUVÉE ici. On s'aligne dessus, et on lit la valeur du yaml au
+            # lieu de la figer.
+            evaluation_strategy=train_cfg.get("evaluation_strategy", "steps"),
+            # FIXED 2026-07-28 — les 7 clés ci-dessous existent toutes dans
+            # llm_config.yaml ET sont exposées par TRAINING_SCHEMA dans l'UI,
+            # mais aucune n'était lue: les modifier depuis l'onglet LoRA &
+            # Quantization n'avait strictement aucun effet sur l'entraînement.
+            # Même famille de bug que le clobber d'apply_environment() —
+            # config présente, snapshot correct, trainer qui l'ignore.
+            per_device_eval_batch_size=int(train_cfg.get(
+                "per_device_eval_batch_size", train_cfg["per_device_train_batch_size"])),
+            warmup_ratio=float(train_cfg.get("warmup_ratio", 0.0)),
+            lr_scheduler_type=train_cfg.get("lr_scheduler_type", "linear"),
+            save_total_limit=int(train_cfg["save_total_limit"]) if train_cfg.get("save_total_limit") else None,
+            load_best_model_at_end=bool(train_cfg.get("load_best_model_at_end", False)),
+            metric_for_best_model=train_cfg.get("metric_for_best_model", "eval_loss"),
+            greater_is_better=bool(train_cfg.get("greater_is_better", False)),
             report_to="none",
             remove_unused_columns=False,
             dataloader_pin_memory=True,
@@ -106,6 +136,18 @@ class LLMTrainer(BaseTrainer):
             # CHANGED: was hardcoded True unconditionally — now the actual
             # toggle from the LoRA & Quantization tab / llm_config.yaml.
             gradient_checkpointing=bool(train_cfg.get("gradient_checkpointing", True)),
+            # FIXED 2026-07-28 — cause du warning "None of the inputs have
+            # requires_grad=True. Gradients will be None" vu pendant le run STT.
+            # Avec le checkpointing REENTRANT (le défaut), PyTorch exige qu'au
+            # moins UNE entrée du segment checkpointé ait requires_grad=True,
+            # sinon il saute purement et simplement le backward de ce segment —
+            # les params LoRA À L'INTÉRIEUR ne reçoivent AUCUN gradient.
+            # prepare_model_for_kbit_training() appelle bien
+            # enable_input_require_grads(), mais ça n'accroche que
+            # get_input_embeddings() — donc l'ENCODEUR Whisper (qui prend
+            # input_features via un stack conv, pas des embeddings) reste
+            # non couvert. use_reentrant=False n'a pas cette contrainte.
+            gradient_checkpointing_kwargs={"use_reentrant": False},
         )
 
     def train(self, train_dataset, eval_dataset):
@@ -128,12 +170,33 @@ class LLMTrainer(BaseTrainer):
         lora_config = self.build_lora_config()
 
         print("🔥 SFTTrainer...")
+
+        # FIXED 2026-07-28 — SFTTrainer était construit SANS dataset_text_field
+        # ni max_seq_length. Sans l'un des deux (dataset_text_field ou
+        # formatting_func), TRL ne peut pas savoir quelle colonne contient le
+        # texte et lève "You need to pass a `dataset_text_field` or
+        # `formatting_func`" — le Gold LLM est du TEXTE (ChatML), pas des
+        # tokens (CLAUDE.md §5), donc ce chemin n'est pas contournable.
+        # max_seq_length: 2048 était lui aussi une clé morte dans le yaml.
+        text_field = self.config["dataset"].get("text_field", "text_formatted")
+        if hasattr(train_dataset, "column_names") and text_field not in train_dataset.column_names:
+            # Erreur explicite plutôt qu'un message TRL cryptique — même style
+            # de validation que celle que stt_pipeline.py fait déjà sur ses
+            # colonnes configurées.
+            raise ValueError(
+                f"dataset.text_field='{text_field}' introuvable dans le Gold dataset. "
+                f"Colonnes réelles: {list(train_dataset.column_names)}. "
+                f"Corrige `dataset.text_field` dans llm_config.yaml."
+            )
+
         trainer = SFTTrainer(
             model=self.model,
             train_dataset=train_dataset,
             eval_dataset=eval_dataset,
             peft_config=lora_config,
             args=training_args,
+            dataset_text_field=text_field,
+            max_seq_length=int(self.config["dataset"].get("max_seq_length", 2048)),
             callbacks=getattr(self, "callbacks", None) or None,   # <-- Phase 3
         )
 

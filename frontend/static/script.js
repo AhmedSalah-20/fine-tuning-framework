@@ -767,6 +767,8 @@ let trainingEventSource = null;
 let activeStreamModelType = null;
 let lastKnownLR = null;   // rafraîchi à chaque `log`, échantillonné dans valChart à chaque `eval`
 let firstStepSeen = false;   // conditionne la transition de phase loading -> training
+let bestWer = null;          // meilleur (= plus bas) WER vu sur ce run — miroir de
+                             // metric_for_best_model="wer" / greater_is_better=False
 let currentRunMeta = {   // capturé au moment du lancement (launchTraining) + complété par le 1er event `gpu`
     run_id: null, model_id: null, environment: null, precision: null,
     lora_r: null, lora_alpha: null, use_4bit: null, num_train_epochs: null, gpu_device: null,
@@ -782,6 +784,7 @@ function startRealTrainingStream(modelType) {
     activeStreamModelType = modelType;
     lastKnownLR = null;
     firstStepSeen = false;
+    bestWer = null;
     trainStartTime = null;
     setTrainingPhase('Connecting to training stream...');
 
@@ -799,6 +802,15 @@ function startRealTrainingStream(modelType) {
     document.getElementById('eta-text').innerText = '—';
     document.getElementById('prog-pct').innerText = '0%';
     document.getElementById('main-prog-bar').style.width = '0%';
+    const valLossBadge = document.getElementById('val-loss-badge');
+    if (valLossBadge) valLossBadge.innerText = 'val_loss —';
+    const werBadgeReset = document.getElementById('wer-badge');
+    if (werBadgeReset) {
+        werBadgeReset.innerText = 'WER —';
+        werBadgeReset.title = '';
+        // Re-caché: il ne réapparaît que si ce run remonte vraiment un WER.
+        werBadgeReset.style.display = 'none';
+    }
 
     // Charts à vide pour les vraies données — pas la fausse courbe pré-remplie
     // du mock. Même pattern destroy()+initCharts() que startTrainingSim().
@@ -942,9 +954,43 @@ function onTrainingEval(data) {
         valChart.update('none');
     }
 
+    // --- Badges "Validation Metrics" ---
+    if (typeof data.eval_loss === 'number') {
+        const lossBadge = document.getElementById('val-loss-badge');
+        if (lossBadge) lossBadge.innerText = `val_loss ${data.eval_loss.toFixed(4)}`;
+    }
+
+    // WER: affiché SEULEMENT quand la métrique est réellement dans le payload,
+    // pas selon le pipeline type. Data-driven exprès — un run LLM n'affichera
+    // jamais un badge WER vide, et si un jour TTS remonte un WER il apparaîtra
+    // tout seul sans toucher à ce code.
+    if (typeof data.eval_wer === 'number') {
+        if (bestWer === null || data.eval_wer < bestWer) {
+            bestWer = data.eval_wer;
+        }
+        const werBadge = document.getElementById('wer-badge');
+        if (werBadge) {
+            werBadge.style.display = '';
+            // WER est un RATIO (evaluate.load("wer") ne renvoie pas de %).
+            // Convention ASR: on l'affiche en pourcentage. Peut légitimement
+            // dépasser 100% — les insertions ne sont pas bornées (ton run à
+            // 1.4902 = 149.02%, normal pour un modèle quasi pas entraîné).
+            werBadge.innerText = `WER ${(data.eval_wer * 100).toFixed(2)}%`;
+            werBadge.title = `WER ${data.eval_wer.toFixed(4)} · meilleur jusqu'ici: ${(bestWer * 100).toFixed(2)}%`;
+        }
+    }
+
     const parts = [`EVAL step=${data.step}`];
     if (typeof data.eval_loss === 'number') parts.push(`eval_loss=${data.eval_loss.toFixed(4)}`);
-    if (typeof data.eval_wer === 'number') parts.push(`wer=${data.eval_wer.toFixed(4)}`);
+    if (typeof data.eval_wer === 'number') {
+        parts.push(`wer=${data.eval_wer.toFixed(4)} (${(data.eval_wer * 100).toFixed(2)}%)`);
+    }
+    if (typeof data.eval_cer === 'number') {
+        // Le backend forwarde déjà eval_cer (on_evaluate); STTTrainer.compute_metrics()
+        // ne renvoie que "wer" aujourd'hui, donc ça ne se déclenche pas encore —
+        // mais si tu ajoutes CER aux métriques, il s'affichera sans autre changement.
+        parts.push(`cer=${data.eval_cer.toFixed(4)} (${(data.eval_cer * 100).toFixed(2)}%)`);
+    }
     logToConsole(`[${parts.join(' | ')}]`, true);
 }
 

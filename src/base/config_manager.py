@@ -100,15 +100,15 @@ LORA_PRESETS: dict[str, dict[str, dict[str, Any]]] = {
     },
 }
 
-# task_type: LLM uses CAUSAL_LM. STT matches the existing choice already
-# committed in stt_trainer.py: task_type="SEQ_2_SEQ_LM". Worth knowing: HF's
-# own most-cited reference LoRA-Whisper notebook (huggingface/peft
-# examples/int8_training) builds LoraConfig with NO task_type at all, since
-# Whisper isn't one of PEFT's standard task types — SEQ_2_SEQ_LM is a
-# reasonable choice but not the only one seen in the wild. Not changing the
-# existing committed choice here; just flagging it as something to watch
-# during the Phase 3 smoke test (e.g. if generate()-based inference behaves
-# oddly after LoRA-wrapping).
+# task_type: LLM uses CAUSAL_LM. STT: FIXED 2026-07-27 — was "SEQ_2_SEQ_LM",
+# which routes PEFT through PeftModelForSeq2SeqLM, whose forward() explicitly
+# passes input_ids= to the base model. Whisper's forward takes input_features
+# and rejects input_ids entirely (confirmed: PEFT issue #1988, TypeError
+# "WhisperForConditionalGeneration.forward() got an unexpected keyword
+# argument 'input_ids'"). None routes through the generic PeftModel, whose
+# forward() is a plain passthrough — matches stt_trainer.py's
+# _lora_task_type(), which must stay in sync with this or validation and
+# training build two different LoraConfigs (§9).
 LORA_TASK_TYPE: dict[str, Optional[str]] = {
     "llm": "CAUSAL_LM",
     "stt": None,
@@ -254,10 +254,17 @@ class ConfigManager:
         return self._merged
 
     def apply_preset(self, preset_name: str) -> "ConfigManager":
-        """Overwrite the merged peft: block with a named preset's values. Returns
-        self for chaining. Raises KeyError (caller maps this to HTTP 400) if the
-        preset doesn't exist for this pipeline_type — fail loud, don't silently
-        fall back to something the user didn't ask for."""
+        """Fill in peft: values from a named preset — ONLY for keys the request
+        didn't already explicitly override. Returns self for chaining. Raises
+        KeyError (caller maps this to HTTP 400) if the preset doesn't exist for
+        this pipeline_type — fail loud, don't silently fall back to something
+        the user didn't ask for.
+
+        FIXED 2026-07-28 — same bug class as apply_environment(): this used to
+        unconditionally overwrite peft: with the preset's fixed values, so
+        editing rank/alpha manually after picking a preset had zero effect —
+        flagged as a gotcha several turns ago, now has the fix to match.
+        """
         presets = LORA_PRESETS.get(self.pipeline_type, {})
         if preset_name not in presets:
             raise KeyError(
@@ -265,30 +272,58 @@ class ConfigManager:
                 f"Available: {list(presets.keys())}"
             )
         preset = {k: v for k, v in presets[preset_name].items() if k != "label"}
-        self.merged()["peft"].update(preset)
+        peft_over = self.overrides.get("peft", {}) or {}
+        merged_peft = self.merged()["peft"]
+        for key, value in preset.items():
+            if key not in peft_over:
+                merged_peft[key] = value
         return self
 
     def apply_environment(self, environment: str) -> "ConfigManager":
-        """Overwrite model_id / batch size / max_samples / use_4bit from the
-        local|kaggle profile. UI-selected environment always wins over whatever
-        happens to be sitting in the YAML."""
+        """Fill in model_id / batch size / max_samples / use_4bit from the
+        local|kaggle profile — but ONLY for keys the request didn't already
+        explicitly send in overrides.
+
+        FIXED 2026-07-28 — this was the actual cause of "my UI changes to
+        per_device_train_batch_size / gradient_accumulation_steps get
+        ignored". The old version ran AFTER merged() had already deep-merged
+        `overrides` in, then unconditionally overwrote these exact keys with
+        ENVIRONMENT_PROFILES's fixed numbers — so whatever you typed in the
+        form was silently clobbered by the environment's defaults on every
+        single request, not just the first hydration. Same class of bug as
+        apply_preset() below (already flagged, now fixed the same way):
+        environment/preset should only supply a value when the request
+        didn't provide one, not overwrite one that's already there.
+        """
         profiles = ENVIRONMENT_PROFILES.get(self.pipeline_type, {})
         if environment not in profiles:
             raise KeyError(f"Unknown environment {environment!r}. Available: {list(profiles.keys())}")
         profile = profiles[environment]
         merged = self.merged()
-        merged["model"]["model_id"] = profile["model_id"]
-        merged["training"]["per_device_train_batch_size"] = profile["per_device_train_batch_size"]
-        merged["training"]["gradient_accumulation_steps"] = profile["gradient_accumulation_steps"]
-        merged.setdefault("dataset", {})["max_samples"] = profile["max_samples"]
-        merged["peft"]["use_4bit"] = profile["use_4bit"]
+
+        model_over = self.overrides.get("model", {}) or {}
+        training_over = self.overrides.get("training", {}) or {}
+        peft_over = self.overrides.get("peft", {}) or {}
+        dataset_over = self.overrides.get("dataset", {}) or {}
+
+        if "model_id" not in model_over:
+            merged["model"]["model_id"] = profile["model_id"]
+        if "per_device_train_batch_size" not in training_over:
+            merged["training"]["per_device_train_batch_size"] = profile["per_device_train_batch_size"]
+        if "gradient_accumulation_steps" not in training_over:
+            merged["training"]["gradient_accumulation_steps"] = profile["gradient_accumulation_steps"]
+        if "max_samples" not in dataset_over:
+            merged.setdefault("dataset", {})["max_samples"] = profile["max_samples"]
+        if "use_4bit" not in peft_over:
+            merged["peft"]["use_4bit"] = profile["use_4bit"]
+
         self._environment = environment
         return self
 
     def build_lora_config(self):
         """Constructs and returns a REAL peft.LoraConfig. If the UI sent a bad
         rank/target_modules combo, this raises here — before any model download
-        or training attempt, not mid-run."""
+        or training attempt."""
         task_type = LORA_TASK_TYPE.get(self.pipeline_type)
         return build_lora_config_from_dict(self.merged()["peft"], task_type=task_type)
 

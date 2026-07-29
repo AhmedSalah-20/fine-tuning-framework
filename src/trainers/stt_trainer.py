@@ -248,6 +248,18 @@ class STTTrainer(BaseTrainer):
             # NEW: wasn't set at all before — training.gradient_checkpointing
             # wasn't in stt_config.yaml either, see the yaml diff.
             gradient_checkpointing=bool(train_cfg.get("gradient_checkpointing", True)),
+            # FIXED 2026-07-28 — cause du warning "None of the inputs have
+            # requires_grad=True. Gradients will be None" vu pendant le run STT.
+            # Avec le checkpointing REENTRANT (le défaut), PyTorch exige qu'au
+            # moins UNE entrée du segment checkpointé ait requires_grad=True,
+            # sinon il saute purement et simplement le backward de ce segment —
+            # les params LoRA À L'INTÉRIEUR ne reçoivent AUCUN gradient.
+            # prepare_model_for_kbit_training() appelle bien
+            # enable_input_require_grads(), mais ça n'accroche que
+            # get_input_embeddings() — donc l'ENCODEUR Whisper (qui prend
+            # input_features via un stack conv, pas des embeddings) reste
+            # non couvert. use_reentrant=False n'a pas cette contrainte.
+            gradient_checkpointing_kwargs={"use_reentrant": False},
         )
 
         data_collator = DataCollatorSpeechSeq2SeqWithPadding(

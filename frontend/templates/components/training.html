@@ -41,7 +41,10 @@
                     <h4><i class="fas fa-wave-square blue-text"></i> Validation Metrics</h4>
                     <p>WER / PPL and Scheduler tracking</p>
                 </div>
-                <div class="badges"><span class="badge blue-outline">val_loss</span></div>
+                <div class="badges">
+                    <span class="badge blue-outline" id="val-loss-badge">val_loss —</span>
+                    <span class="badge red-outline" id="wer-badge" style="display: none;">WER —</span>
+                </div>
             </div>
             <canvas id="valChart" height="200"></canvas>
         </div>

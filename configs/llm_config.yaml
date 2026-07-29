@@ -17,6 +17,15 @@ dataset:
   # Formatting parameters (Yemchi lel training)
   format_style: "chatml"           # ChatML dima the best lel LLMs jdod
   max_seq_length: 2048
+
+  # JDID 2026-07-28 (config-first, §9): la colonne que le Gold layer produit et
+  # que SFTTrainer doit lire. Elle était documentée dans le commentaire en haut
+  # de ce fichier ("text_formatted") mais n'existait comme clé nulle part —
+  # llm_trainer.py ne la passait donc pas à SFTTrainer du tout. Si ton
+  # llm_pipeline.py nomme la colonne autrement, change-la ICI (pas dans le
+  # trainer): le trainer valide maintenant son existence et liste les colonnes
+  # réelles dans l'erreur si elle manque.
+  text_field: "text_formatted"
   remove_extra_spaces: true
   lowercase: false
 
@@ -44,7 +53,14 @@ model:
   
   task: "causal-lm"
   trust_remote_code: true
-  use_flash_attention_2: true      # Rodha true ken l'GPU ysupporti (kima A100/H100/RTX3090)
+  # FIXED 2026-07-28: était `true`. Flash Attention 2 exige compute capability
+  # >= 8.0 (Ampere/Ada/Hopper). AUCUN des environnements réels de ce projet ne
+  # qualifie: GTX 1050 = 6.1 (Pascal), Kaggle T4 = 7.5 (Turing), Kaggle P100 =
+  # 6.0 (Pascal). Laisser `true` faisait passer
+  # attn_implementation="flash_attention_2" -> erreur dure au chargement.
+  # Même catégorie de contrainte matérielle que bf16 (CLAUDE.md §2/§12):
+  # à ne réactiver que si une carte Ampere+ entre dans le tableau.
+  use_flash_attention_2: false
 
 peft:
   # QLoRA Configuration (Idéal lel memoire)
