@@ -1680,3 +1680,469 @@ function toggleAdvancedSettings() {
         icon.classList.add('fa-chevron-down');
     }
 }
+// ==========================================
+// 6. PHASE 4 — BENCHMARKING
+// ==========================================
+// À COLLER à la fin de frontend/static/script.js.
+//
+// ⚠️ UNE SEULE modification dans le code existant: dans switchTab(), à côté du
+//    bloc `if (tabId === 'config') { initLoraTab(); }` (~ligne 635), ajouter:
+//
+//        if (tabId === 'benchmarking') {
+//            initBenchmarkingTab();
+//        }
+//
+// Même point de déclenchement que l'onglet LoRA: on hydrate à l'ouverture, pas
+// au chargement de la page — l'onglet est déjà dans le DOM mais en display:none,
+// et un canvas caché ne se dimensionne pas correctement (Chart.js le mesure à
+// 0x0). C'est pour ça que les charts sont construits ici et pas dans initCharts().
+
+const BM_PALETTE = [
+    '#ED1C24',  // rouge Ooredoo — toujours le 1er run sélectionné
+    '#2563EB', '#059669', '#D97706', '#7C3AED',
+    '#DB2777', '#0891B2', '#65A30D', '#DC2626', '#4F46E5',
+    '#0F766E', '#9333EA'
+];
+
+const benchmarkState = {
+    modelType: 'stt',
+    runs: [],                 // réponse de /api/benchmarking/runs/{type}
+    selected: [],             // run_ids, ordre = ordre de sélection (= couleur)
+    comparison: null,         // réponse de /api/benchmarking/compare/{type}
+    sort: { key: null, dir: 'asc' },
+    charts: [],               // instances Chart.js à détruire avant re-render
+    loading: false
+};
+
+function bmEsc(value) {
+    return String(value ?? '').replace(/[&<>"']/g,
+        c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function bmColor(runId) {
+    const i = benchmarkState.selected.indexOf(runId);
+    return BM_PALETTE[(i < 0 ? 0 : i) % BM_PALETTE.length];
+}
+
+// ---- Chargement ----------------------------------------------------------
+
+async function initBenchmarkingTab() {
+    const select = document.getElementById('bm-pipeline-type');
+    if (select) benchmarkState.modelType = select.value || 'stt';
+    await loadBenchmarkRuns();
+}
+
+async function onBenchmarkPipelineChange() {
+    benchmarkState.modelType = document.getElementById('bm-pipeline-type').value;
+    benchmarkState.selected = [];
+    benchmarkState.comparison = null;
+    benchmarkState.sort = { key: null, dir: 'asc' };
+    await loadBenchmarkRuns();
+}
+
+async function loadBenchmarkRuns() {
+    const list = document.getElementById('bm-run-list');
+    if (!list) return;
+
+    benchmarkState.loading = true;
+    list.innerHTML = `<div class="bm-empty" style="padding:32px 16px;">
+        <i class="fas fa-spinner fa-spin"></i><p>Lecture de outputs/gold/${bmEsc(benchmarkState.modelType)}/…</p></div>`;
+
+    try {
+        const res = await fetch(`/api/benchmarking/runs/${benchmarkState.modelType}`);
+        const data = await res.json();
+        if (data.status !== 'success') throw new Error(data.message || 'Réponse inattendue');
+
+        benchmarkState.runs = data.runs || [];
+        // Présélection: les 2 runs comparables les plus récents. Ouvrir l'onglet
+        // sur un tableau déjà rempli vaut mieux qu'un écran vide à configurer.
+        if (benchmarkState.selected.length === 0) {
+            benchmarkState.selected = benchmarkState.runs
+                .filter(r => r.eligible).slice(0, 2).map(r => r.run_id);
+        }
+        renderBenchmarkRunList();
+        await refreshBenchmarkComparison();
+    } catch (err) {
+        list.innerHTML = `<div class="bm-empty" style="padding:32px 16px;">
+            <i class="fas fa-triangle-exclamation"></i>
+            <h4>Lecture impossible</h4>
+            <p>${bmEsc(err.message)}</p></div>`;
+    } finally {
+        benchmarkState.loading = false;
+    }
+}
+
+// ---- Sélecteur de runs ---------------------------------------------------
+
+function renderBenchmarkRunList() {
+    const list = document.getElementById('bm-run-list');
+    const counter = document.getElementById('bm-run-count');
+    if (!list) return;
+
+    const query = (document.getElementById('bm-search')?.value || '').toLowerCase().trim();
+    const showAll = (document.getElementById('bm-filter-status')?.value || 'eligible') === 'all';
+
+    const visible = benchmarkState.runs.filter(run => {
+        if (!showAll && !run.eligible) return false;
+        if (!query) return true;
+        const hp = run.hyperparams || {};
+        const haystack = [
+            run.run_id, run.status, hp.model_id, hp.environment, hp.preset,
+            hp.lora_r != null ? `r=${hp.lora_r}` : '',
+            hp.learning_rate != null ? `lr=${hp.learning_rate}` : ''
+        ].join(' ').toLowerCase();
+        return haystack.includes(query);
+    });
+
+    if (counter) {
+        const eligible = benchmarkState.runs.filter(r => r.eligible).length;
+        counter.textContent = `${eligible}/${benchmarkState.runs.length}`;
+    }
+
+    if (!visible.length) {
+        list.innerHTML = `<div class="bm-empty" style="padding:32px 16px;">
+            <i class="fas fa-inbox"></i>
+            <h4>${benchmarkState.runs.length ? 'Aucun run ne correspond' : 'Aucun run entraîné'}</h4>
+            <p>${benchmarkState.runs.length
+                ? 'Élargis le filtre ou passe l’affichage sur « Tous ».'
+                : 'Lance un entraînement dans l’onglet Active Training : le résultat apparaîtra ici.'}</p>
+            </div>`;
+        return;
+    }
+
+    list.innerHTML = visible.map(run => {
+        const hp = run.hyperparams || {};
+        const isSelected = benchmarkState.selected.includes(run.run_id);
+        const classes = ['bm-run',
+            isSelected ? 'is-selected' : '',
+            run.eligible ? '' : 'is-blocked'].filter(Boolean).join(' ');
+
+        const bits = [];
+        if (hp.lora_r != null) bits.push(`r=${hp.lora_r}`);
+        if (hp.lora_alpha != null) bits.push(`α=${hp.lora_alpha}`);
+        if (hp.learning_rate != null) bits.push(`lr=${hp.learning_rate}`);
+        if (hp.effective_batch_size != null) bits.push(`bs=${hp.effective_batch_size}`);
+        if (run.metrics?.steps != null) bits.push(`${run.metrics.steps} steps`);
+
+        let chip = '<span class="bm-chip bm-chip-ok">Comparable</span>';
+        if (!run.eligible) chip = '<span class="bm-chip bm-chip-bad">Rejeté</span>';
+        else if ((run.warnings || []).includes('run_stopped')) chip = '<span class="bm-chip bm-chip-warn">Arrêté</span>';
+
+        const swatch = isSelected
+            ? `<span class="bm-swatch" style="background:${bmColor(run.run_id)}"></span>` : '';
+
+        // L'invariant est appliqué côté serveur; ici on ne fait que refléter
+        // `eligible` — le checkbox d'un run rejeté est désactivé, pas caché,
+        // et son motif reste lisible (§10 P4: "surface the rejection").
+        return `
+        <div class="${classes}" onclick="${run.eligible ? `toggleBenchmarkRun('${bmEsc(run.run_id)}')` : ''}">
+            <input type="checkbox" ${isSelected ? 'checked' : ''} ${run.eligible ? '' : 'disabled'}
+                   onclick="event.stopPropagation(); ${run.eligible ? `toggleBenchmarkRun('${bmEsc(run.run_id)}')` : ''}">
+            <div style="flex:1; min-width:0;">
+                <div class="bm-run-id">${swatch}${bmEsc(run.run_id)}</div>
+                <div class="bm-run-meta">
+                    ${chip}
+                    ${hp.model_id ? ` · ${bmEsc(hp.model_id)}` : ''}
+                    ${hp.environment ? ` · ${bmEsc(hp.environment)}` : ''}
+                    ${bits.length ? `<br>${bmEsc(bits.join(' · '))}` : ''}
+                    ${run.has_history ? '' : '<br><span style="color:#B45309;">pas de courbe enregistrée</span>'}
+                </div>
+                ${(run.reason_labels || []).length
+                    ? `<div class="bm-run-why">${run.reason_labels.map(bmEsc).join('<br>')}</div>` : ''}
+            </div>
+        </div>`;
+    }).join('');
+}
+
+function toggleBenchmarkRun(runId) {
+    const i = benchmarkState.selected.indexOf(runId);
+    if (i >= 0) benchmarkState.selected.splice(i, 1);
+    else {
+        if (benchmarkState.selected.length >= 12) {
+            alert('12 runs maximum : au-delà, les courbes superposées deviennent illisibles.');
+            return;
+        }
+        benchmarkState.selected.push(runId);   // l'ordre fixe la couleur
+    }
+    renderBenchmarkRunList();
+    refreshBenchmarkComparison();
+}
+
+// ---- Comparaison ---------------------------------------------------------
+
+async function refreshBenchmarkComparison() {
+    const empty = document.getElementById('bm-empty-state');
+    const panel = document.getElementById('bm-comparison');
+    const exportBtn = document.getElementById('bm-export-btn');
+    if (!panel || !empty) return;
+
+    if (!benchmarkState.selected.length) {
+        panel.style.display = 'none';
+        empty.style.display = 'block';
+        if (exportBtn) exportBtn.disabled = true;
+        bmDestroyCharts();
+        return;
+    }
+
+    try {
+        const url = `/api/benchmarking/compare/${benchmarkState.modelType}`
+                  + `?run_ids=${encodeURIComponent(benchmarkState.selected.join(','))}`;
+        const res = await fetch(url);
+        const data = await res.json();
+        if (data.status !== 'success') throw new Error(data.message || 'Comparaison impossible');
+
+        benchmarkState.comparison = data;
+        empty.style.display = 'none';
+        panel.style.display = 'block';
+        if (exportBtn) exportBtn.disabled = data.rows.length === 0;
+
+        renderBenchmarkNotes(data);
+        renderBenchmarkKpis(data);
+        renderBenchmarkTable(data);
+        renderBenchmarkCharts(data);
+    } catch (err) {
+        panel.style.display = 'none';
+        empty.style.display = 'block';
+        empty.innerHTML = `<i class="fas fa-triangle-exclamation"></i>
+            <h4>Comparaison impossible</h4><p>${bmEsc(err.message)}</p>`;
+    }
+}
+
+function renderBenchmarkNotes(data) {
+    const host = document.getElementById('bm-notes');
+    if (!host) return;
+    let html = '';
+
+    if ((data.rejected || []).length) {
+        html += `<div class="bm-note bm-note-bad">
+            <i class="fas fa-ban" style="margin-top:2px;"></i>
+            <div><strong>${data.rejected.length} run(s) écarté(s) de la comparaison.</strong>
+            <ul>${data.rejected.map(r =>
+                `<li><code>${bmEsc(r.run_id)}</code> — ${r.reason_labels.map(bmEsc).join(', ')}</li>`
+            ).join('')}</ul></div></div>`;
+    }
+    if ((data.notes || []).length) {
+        html += `<div class="bm-note bm-note-warn">
+            <i class="fas fa-circle-info" style="margin-top:2px;"></i>
+            <div><ul style="margin-left:16px;">${data.notes.map(n => `<li>${bmEsc(n)}</li>`).join('')}</ul></div>
+        </div>`;
+    }
+    host.innerHTML = html;
+}
+
+function renderBenchmarkKpis(data) {
+    const host = document.getElementById('bm-kpis');
+    if (!host) return;
+
+    const primary = data.primary_metric || {};
+    const cards = [];
+
+    const kpi = (label, value, sub) => `
+        <div class="bm-kpi">
+            <div class="bm-kpi-label">${bmEsc(label)}</div>
+            <div class="bm-kpi-value">${value}</div>
+            <div class="bm-kpi-sub">${bmEsc(sub || '')}</div>
+        </div>`;
+
+    cards.push(kpi('Runs comparés', data.compared,
+        data.rejected.length ? `${data.rejected.length} écarté(s)` : 'aucun rejet'));
+
+    // Métrique principale de la modalité — le backend dit laquelle, le
+    // frontend ne décide pas que "WER" est le bon indicateur pour STT.
+    if (primary.key) {
+        const winnerId = data.best[primary.key];
+        const winnerRow = data.rows.find(r => r.run_id === winnerId);
+        const col = data.columns.find(c => c.key === primary.key);
+        cards.push(kpi(
+            primary.label,
+            winnerRow ? bmFormat(winnerRow.values[primary.key], col) : '—',
+            winnerId || 'un seul run — pas de gagnant'
+        ));
+    } else {
+        cards.push(kpi('Métrique principale', '—', primary.label || 'non disponible'));
+    }
+
+    const speedWinner = data.best['steps_per_sec'];
+    const speedRow = data.rows.find(r => r.run_id === speedWinner);
+    cards.push(kpi('Débit le plus élevé',
+        speedRow ? bmFormat(speedRow.values['steps_per_sec'], { decimals: 3 }) + ' st/s' : '—',
+        speedWinner || '—'));
+
+    const vramWinner = data.best['peak_vram_mb'];
+    const vramRow = data.rows.find(r => r.run_id === vramWinner);
+    cards.push(kpi('Empreinte VRAM la plus faible',
+        vramRow ? bmFormat(vramRow.values['peak_vram_mb'], { decimals: 0 }) + ' MB' : '—',
+        vramWinner || 'non mesuré sur ces runs'));
+
+    host.innerHTML = cards.join('');
+}
+
+// ---- Tableau -------------------------------------------------------------
+
+function bmFormat(value, col) {
+    if (value === null || value === undefined || value === '') return '—';
+    if (typeof value === 'boolean') return value ? 'oui' : 'non';
+    if (typeof value !== 'number') return bmEsc(value);
+
+    const decimals = col?.decimals ?? 3;
+    // Un LR de 1e-4 affiché en décimal donne "0.0001000" — illisible dans une
+    // colonne. Notation scientifique dès que la valeur est très petite.
+    if (value !== 0 && Math.abs(value) < 0.001) return value.toExponential(1);
+    if (Math.abs(value) >= 1e6) return value.toExponential(2);
+    return value.toFixed(decimals);
+}
+
+function renderBenchmarkTable(data) {
+    const head = document.getElementById('bm-table-head');
+    const body = document.getElementById('bm-table-body');
+    if (!head || !body) return;
+
+    head.innerHTML = `<th onclick="sortBenchmarkTable('run_id')">Run
+            <span class="bm-sort">↕</span></th>`
+        + data.columns.map(col => {
+            const sorted = benchmarkState.sort.key === col.key;
+            const arrow = sorted ? (benchmarkState.sort.dir === 'asc' ? '↑' : '↓') : '↕';
+            const unit = col.unit ? ` (${col.unit})` : '';
+            return `<th class="${sorted ? 'is-sorted' : ''}" onclick="sortBenchmarkTable('${col.key}')"
+                        title="${col.direction === 'lower' ? 'plus bas = mieux'
+                              : col.direction === 'higher' ? 'plus haut = mieux' : ''}">
+                    ${bmEsc(col.label)}${bmEsc(unit)}<span class="bm-sort">${arrow}</span></th>`;
+        }).join('');
+
+    const rows = bmSortedRows(data);
+
+    body.innerHTML = rows.map(row => {
+        const warn = (row.warning_labels || []).length
+            ? `<span class="bm-chip bm-chip-warn" title="${bmEsc(row.warning_labels.join(' · '))}">!</span>` : '';
+        const cells = data.columns.map(col => {
+            const value = row.values[col.key];
+            // Cellule gagnante: data.best vient du backend.
+            const isWin = data.best[col.key] === row.run_id && data.rows.length > 1;
+            const empty = (value === null || value === undefined);
+            return `<td class="${isWin ? 'bm-win' : ''} ${empty ? 'bm-cell-empty' : ''}">${bmFormat(value, col)}</td>`;
+        }).join('');
+
+        return `<tr>
+            <td>
+                <span class="bm-swatch" style="background:${bmColor(row.run_id)}"></span>
+                <span style="font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;">${bmEsc(row.run_id)}</span>
+                ${warn}
+                <div style="font-size:11px;color:#64748B;margin-top:3px;">
+                    ${bmEsc(row.model_id || '—')}${row.environment ? ' · ' + bmEsc(row.environment) : ''}
+                </div>
+            </td>${cells}</tr>`;
+    }).join('');
+}
+
+function bmSortedRows(data) {
+    const { key, dir } = benchmarkState.sort;
+    const rows = [...data.rows];
+    if (!key) return rows;
+    const sign = dir === 'asc' ? 1 : -1;
+    return rows.sort((a, b) => {
+        const va = key === 'run_id' ? a.run_id : a.values[key];
+        const vb = key === 'run_id' ? b.run_id : b.values[key];
+        // Les valeurs manquantes vont toujours en bas, quel que soit le sens du
+        // tri: un "—" en tête de classement se lirait comme un résultat.
+        if (va == null && vb == null) return 0;
+        if (va == null) return 1;
+        if (vb == null) return -1;
+        if (typeof va === 'number' && typeof vb === 'number') return (va - vb) * sign;
+        return String(va).localeCompare(String(vb)) * sign;
+    });
+}
+
+function sortBenchmarkTable(key) {
+    const s = benchmarkState.sort;
+    s.dir = (s.key === key && s.dir === 'asc') ? 'desc' : 'asc';
+    s.key = key;
+    if (benchmarkState.comparison) renderBenchmarkTable(benchmarkState.comparison);
+}
+
+// ---- Graphiques ----------------------------------------------------------
+
+function bmDestroyCharts() {
+    benchmarkState.charts.forEach(c => { try { c.destroy(); } catch (e) { /* déjà détruit */ } });
+    benchmarkState.charts = [];
+}
+
+function renderBenchmarkCharts(data) {
+    const host = document.getElementById('bm-charts');
+    if (!host) return;
+    bmDestroyCharts();
+
+    const available = (data.chart_series || []).filter(s => (data.series[s.key] || []).length);
+
+    if (!available.length) {
+        const anyRow = data.rows.length > 0;
+        host.innerHTML = `<div class="bm-chart-card"><div class="bm-empty" style="padding:32px 16px;">
+            <i class="fas fa-chart-line"></i>
+            <h4>Aucune courbe à afficher</h4>
+            <p>${anyRow
+                ? 'Ces runs sont antérieurs à Phase 4 : leur historique par step n’a jamais été écrit sur disque. Les prochains runs en auront un.'
+                : 'Sélectionne des runs comparables pour afficher leurs courbes.'}</p>
+        </div></div>`;
+        return;
+    }
+
+    host.innerHTML = available.map(s => `
+        <div class="bm-chart-card">
+            <div class="bm-chart-title">${bmEsc(s.label)} — superposition</div>
+            <canvas id="bm-chart-${bmEsc(s.key)}"></canvas>
+        </div>`).join('');
+
+    available.forEach(spec => {
+        const canvas = document.getElementById(`bm-chart-${spec.key}`);
+        if (!canvas) return;
+
+        const datasets = (data.series[spec.key] || []).map(entry => ({
+            label: entry.label,
+            data: entry.points,             // [{x: step, y: valeur}]
+            borderColor: bmColor(entry.run_id),
+            backgroundColor: bmColor(entry.run_id),
+            borderWidth: 2,
+            pointRadius: 2,                 // même leçon qu'en Phase 3: à 0, un run court est invisible
+            pointHoverRadius: 5,
+            tension: 0.25,
+            spanGaps: true
+        }));
+
+        const chart = new Chart(canvas.getContext('2d'), {
+            type: 'line',
+            data: { datasets },
+            options: {
+                responsive: true,
+                maintainAspectRatio: true,
+                aspectRatio: 1.8,           // borne la hauteur sans toucher au CSS (bug B Phase 3)
+                interaction: { mode: 'nearest', intersect: false },
+                plugins: {
+                    legend: { position: 'bottom', labels: { boxWidth: 12, font: { size: 10 } } },
+                    tooltip: { callbacks: { title: items => `step ${items[0].parsed.x}` } }
+                },
+                scales: {
+                    // x LINÉAIRE et pas catégoriel: deux runs de 52 et 6 steps
+                    // n'ont pas les mêmes abscisses. En mode catégoriel, Chart.js
+                    // les alignerait par index et le run court paraîtrait aussi
+                    // long que l'autre.
+                    x: { type: 'linear', title: { display: true, text: 'step' },
+                         grid: { display: false }, ticks: { precision: 0 } },
+                    // y auto-scale, jamais de min/max figé (bug B Phase 3).
+                    y: { title: { display: true, text: spec.y_label }, grid: { color: '#E2E8F0' } }
+                }
+            }
+        });
+        benchmarkState.charts.push(chart);
+    });
+}
+
+// ---- Export --------------------------------------------------------------
+
+function exportBenchmarkCsv() {
+    if (!benchmarkState.selected.length) return;
+    // Navigation directe: le backend renvoie un Content-Disposition: attachment,
+    // le navigateur télécharge sans quitter la page. Pas besoin de Blob côté JS,
+    // et le CSV reste généré au même endroit que les métriques.
+    const url = `/api/benchmarking/export/${benchmarkState.modelType}`
+              + `?run_ids=${encodeURIComponent(benchmarkState.selected.join(','))}`;
+    window.location.href = url;
+}

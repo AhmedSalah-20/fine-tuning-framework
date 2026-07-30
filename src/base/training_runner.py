@@ -25,13 +25,13 @@ from __future__ import annotations
 
 import gc
 import json
+import uuid
 import queue
 import threading
 import time
 import traceback
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-
 from transformers import TrainerCallback
 
 # ---------------------------------------------------------------------------
@@ -57,6 +57,19 @@ MAX_QUEUE = 2000
 # Historique gardé en RAM pour qu'un client SSE qui se connecte en retard puisse
 # rejouer ce qu'il a raté (utilisé au Step 3).
 MAX_HISTORY = 1000
+
+# --- NOUVEAU Phase 4 ---------------------------------------------------------
+# L'historique ci-dessus vit uniquement en RAM et meurt avec le process. Le
+# Benchmarking (Phase 4) a besoin des courbes APRÈS la fin du run, donc on
+# écrit aussi sur disque, à côté de training_result.json.
+HISTORY_FILE = "metrics_history.jsonl"
+
+# JSONL et pas JSON: écrit ligne par ligne pendant le run -> un crash / OOM
+# laisse quand même un historique partiel exploitable. On ne persiste que ce
+# qui a une valeur analytique: `status`, `stopping`, `warning`, `end`... n'ont
+# aucun intérêt une fois le run terminé, et training_result.json porte déjà
+# le statut final.
+PERSISTED_EVENTS = {"log", "eval", "gpu", "params", "dataset", "start", "error"}
 
 
 # ---------------------------------------------------------------------------
@@ -128,7 +141,38 @@ class TrainingProgressCallback(TrainerCallback):
 
     def on_train_begin(self, args, state, control, **kwargs):
         self.push("start", {**self._progress(state), "message": "boucle d'entraînement démarrée"})
+        # NOUVEAU Phase 4 — comptage des paramètres.
+        # C'est LE bon point de capture: HF passe ici le modèle réellement
+        # utilisé par la boucle. Le faire dans BaseTrainer.apply_lora() raterait
+        # tous les runs LLM, puisque llm_trainer.py n'appelle pas apply_lora()
+        # (SFTTrainer wrappe via peft_config=, §3 CLAUDE.md).
+        self._push_param_counts(kwargs.get("model"))
         return control
+
+    def _push_param_counts(self, model) -> None:
+        if model is None:
+            return
+        try:
+            trainable = total = 0
+            for param in model.parameters():
+                n = param.numel()
+                # bitsandbytes stocke les poids 4-bit empaquetés dans un uint8:
+                # numel() renvoie alors la MOITIÉ du vrai nombre de paramètres.
+                # PEFT applique la même correction dans
+                # print_trainable_parameters() — c'est ce qui donne les
+                # 242,619,648 params de whisper-small dans CLAUDE.md §7.1.
+                if param.__class__.__name__ == "Params4bit":
+                    n = n * 2
+                total += n
+                if param.requires_grad:
+                    trainable += n
+            self.push("params", {
+                "trainable_params": trainable,
+                "all_params": total,
+                "trainable_pct": round(100.0 * trainable / total, 4) if total else None,
+            })
+        except Exception:  # noqa: BLE001 — un comptage raté ne casse pas un run
+            pass
 
     def on_step_end(self, args, state, control, **kwargs):
         if self.stop_event.is_set() and not control.should_training_stop:
@@ -181,10 +225,21 @@ class TrainingRunner:
     Encapsule: instanciation du trainer + thread + queue + stop flag + statut.
 
     Cycle de vie:
-        runner = TrainingRunner("llm", run_id, merged_config)
+        runner = TrainingRunner(
+            "stt", training_run_id, merged_config,
+            source_gold_dir=f"outputs/gold/stt/{dataset_run_id}",   # lecture: train/val
+        )                                                            # écriture: outputs/gold/stt/{training_run_id}/
         runner.start()          # non bloquant
         runner.status_dict()    # état courant (pour /api/training/status)
         runner.stop()           # lève le flag; l'arrêt effectif se fait au step suivant
+
+    `run_id` != `source_gold_dir`'s dataset (bug #9, §10). `run_id` identifie CE
+    LANCEMENT de training — chaque appel doit recevoir un `run_id` frais, minté
+    par l'appelant (app.py `start_training()`), jamais réutilisé d'un lancement
+    à l'autre même contre le même dataset. `source_gold_dir` pointe vers le
+    dataset Gold (un run de Data Pipeline) dont `train/`+`val/` sont lus —
+    plusieurs lancements peuvent partager le même `source_gold_dir` sans se
+    marcher dessus, puisqu'ils écrivent chacun sous leur propre `run_id`.
     """
 
     def __init__(
@@ -194,6 +249,7 @@ class TrainingRunner:
         config: Dict[str, Any],
         gold_dir: Optional[str] = None,
         output_dir: Optional[str] = None,
+        source_gold_dir: Optional[str] = None,
         trainer_cls=None,
     ):
         self.model_type = (model_type or "").lower().strip()
@@ -203,6 +259,22 @@ class TrainingRunner:
         # Convention §5: outputs/gold/{pipeline}/{run_id}/{train,val}
         self.gold_dir = Path(gold_dir) if gold_dir else GOLD_ROOT / self.model_type / self.run_id
         self.output_dir = Path(output_dir) if output_dir else ADAPTER_ROOT / self.model_type / self.run_id
+
+        # --- BUG #9 FIX -------------------------------------------------------
+        # `gold_dir` used to serve DOUBLE duty: source of train/val AND
+        # destination for lora_config.json/training_result.json/metrics_history.jsonl.
+        # That's exactly what caused the collision — every training launch against
+        # the SAME dataset (e.g. sweeping lora_r) wrote into that dataset's own
+        # directory and clobbered the previous launch's artifacts.
+        #
+        # Now: `run_id` identifies THIS TRAINING LAUNCH (fresh per call, minted by
+        # app.py's start_training()). `source_gold_dir` identifies the DATASET
+        # (a prior Data Pipeline run) train/val is read from. Falls back to
+        # `self.gold_dir` when omitted, so any existing caller that doesn't pass
+        # it (tests, a future CLI, etc.) keeps the old single-directory behaviour
+        # unchanged — nothing breaks if a caller doesn't know about this split.
+        self.source_gold_dir = Path(source_gold_dir) if source_gold_dir else self.gold_dir
+
         self._trainer_cls = trainer_cls
 
         self.queue: "queue.Queue" = queue.Queue(maxsize=MAX_QUEUE)
@@ -220,6 +292,12 @@ class TrainingRunner:
         self.history: List[Dict[str, Any]] = []
         self.trainer = None
         self.seq = 0
+
+        # --- NOUVEAU Phase 4 ---
+        self.last_params: Dict[str, Any] = {}
+        self.peak_vram_mb: Optional[float] = None
+        self._history_path = self.gold_dir / HISTORY_FILE
+        self._history_broken = False   # une écriture ratée désactive la suite
 
     # -- API publique -------------------------------------------------------
 
@@ -294,7 +372,10 @@ class TrainingRunner:
                 self.last_log = data
             elif event == "eval":
                 self.last_eval = data
+            elif event == "params":          # <-- NOUVEAU Phase 4
+                self.last_params = data
         self._enqueue(frame)
+        self._persist_frame(frame)   # <-- NOUVEAU Phase 4
         return frame
 
     def _enqueue(self, frame) -> None:
@@ -313,6 +394,56 @@ class TrainingRunner:
                 except queue.Empty:
                     return
 
+    # -- Persistance de l'historique (NOUVEAU Phase 4) ------------------------
+
+    def _persist_frame(self, frame) -> None:
+        """
+        Append d'une ligne JSON par frame. Ouvre/ferme le fichier à chaque
+        appel: avec logging_steps=1 sur un run de 52 steps ça fait ~60 opens,
+        négligeable devant un forward/backward, et ça garantit qu'un kill -9
+        ne perd rien (pas de buffer applicatif à vider).
+
+        Silencieux par conception: si le disque est plein ou le répertoire
+        illisible, on désactive la persistance et on continue à entraîner.
+        Perdre une courbe ne doit jamais faire échouer un training.
+        """
+        if frame is None or self._history_broken:
+            return
+        if frame.get("event") not in PERSISTED_EVENTS:
+            return
+        try:
+            self._history_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self._history_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(frame, ensure_ascii=False) + "\n")
+        except Exception:  # noqa: BLE001
+            self._history_broken = True
+
+    def _reset_history_file(self) -> None:
+        """
+        Un run_id peut être relancé (même dossier Gold, nouvel entraînement).
+        Sans troncature, les courbes du run précédent s'ajouteraient à celles
+        du nouveau et le graphe de Benchmarking mélangerait les deux runs.
+        """
+        try:
+            self._history_path.parent.mkdir(parents=True, exist_ok=True)
+            self._history_path.write_text("", encoding="utf-8")
+        except Exception:  # noqa: BLE001
+            self._history_broken = True
+
+    def _capture_peak_vram(self) -> None:
+        """
+        torch.cuda.max_memory_allocated() = pic depuis le dernier reset. À
+        lire AVANT _release_gpu(), qui vide le cache. C'est la seule métrique
+        de coût mémoire du framework: sur 3 Go de VRAM, c'est elle qui dit si
+        une config passe sur la GTX 1050 ou si elle est réservée à Kaggle.
+        """
+        try:
+            import torch
+            if torch.cuda.is_available():
+                self.peak_vram_mb = round(torch.cuda.max_memory_allocated() / 1024 ** 2, 1)
+        except Exception:  # noqa: BLE001
+            pass
+
     def _set_status(self, status: str, error: Optional[str] = None) -> None:
         with self._lock:
             self.status = status
@@ -324,6 +455,15 @@ class TrainingRunner:
 
     def _run(self) -> None:
         try:
+            # --- NOUVEAU Phase 4 ---
+            self._reset_history_file()
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.reset_peak_memory_stats()
+            except Exception:  # noqa: BLE001
+                pass
+
             cls = self._trainer_cls or resolve_trainer_class(self.model_type)
             self.trainer = cls(self.config)
 
@@ -396,8 +536,12 @@ class TrainingRunner:
     def _load_gold_datasets(self) -> Tuple[Any, Optional[Any]]:
         from datasets import load_from_disk
 
-        train_path = self.gold_dir / "train"
-        val_path = self.gold_dir / "val"
+        # BUG #9 FIX: lit depuis source_gold_dir (le dataset), pas gold_dir (les
+        # artefacts DE CE training). Avant ce fix les deux étaient le même
+        # chemin, donc ça marchait "par accident" — mais écrivait au même endroit
+        # que ça lisait, d'où la collision entre lancements successifs.
+        train_path = self.source_gold_dir / "train"
+        val_path = self.source_gold_dir / "val"
         if not train_path.exists():
             raise FileNotFoundError(
                 f"Gold train dataset introuvable: {train_path}. "
@@ -408,7 +552,10 @@ class TrainingRunner:
         self.push("dataset", {
             "train_rows": len(train_ds),
             "eval_rows": len(eval_ds) if eval_ds is not None else 0,
-            "gold_dir": str(self.gold_dir),
+            # CHANGÉ: c'est source_gold_dir qui a effectivement été lu — annoncer
+            # gold_dir ici aurait été correct avant ce fix (même chemin), mais
+            # serait redevenu trompeur maintenant que les deux divergent.
+            "gold_dir": str(self.source_gold_dir),
         })
         return train_ds, eval_ds
 
@@ -442,6 +589,7 @@ class TrainingRunner:
         ait un seul run_id qui porte dataset + config + résultat.
         """
         try:
+            self._capture_peak_vram()          # <-- NOUVEAU Phase 4, avant _release_gpu()
             self.gold_dir.mkdir(parents=True, exist_ok=True)
             payload = {
                 "run_id": self.run_id,
@@ -453,7 +601,25 @@ class TrainingRunner:
                 "duration_s": round(time.time() - (self.started_at or time.time()), 2),
                 "final_train": dict(self.last_log),
                 "final_eval": dict(self.last_eval),
-                "adapter_dir": str(self.output_dir),
+                # CHANGÉ: as_posix() et pas str(). str(Path(...)) écrit des
+                # antislashs sous Windows ("outputs\\adapters\\stt\\<run_id>").
+                # Relu sous Linux (Kaggle), Path() en fait UN SEUL nom de
+                # fichier littéral contenant des antislashs, pas un chemin à
+                # 4 segments — le fichier devient introuvable et rien ne le
+                # signale. as_posix() écrit toujours des "/", que Windows
+                # accepte tout aussi bien.
+                "adapter_dir": self.output_dir.as_posix(),
+                # --- NOUVEAU Phase 4 ---
+                "peak_vram_mb": self.peak_vram_mb,
+                "params": dict(self.last_params),
+                "history_file": HISTORY_FILE,
+                # --- NOUVEAU bug #9 (lineage) ---
+                # De quel dataset (Data Pipeline run) ce training a été lancé.
+                # Sans ce champ, une fois plusieurs trainings accumulés sous des
+                # run_id distincts, il n'y a plus aucun moyen de savoir lesquels
+                # partagent le même Gold dataset — utile pour Benchmarking
+                # (regrouper par dataset) et pour le débogage.
+                "source_run_id": self.source_gold_dir.name,
             }
             (self.gold_dir / "training_result.json").write_text(
                 json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"

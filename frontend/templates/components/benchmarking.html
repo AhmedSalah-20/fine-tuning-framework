@@ -1,64 +1,269 @@
+<!--
+  frontend/templates/components/benchmarking.html — Phase 4
+
+  RÉÉCRIT: zéro donnée statique. L'ancienne version affichait des chiffres
+  inventés (PPL 8.45, WER 12.1%, MOS 4.1) qui ressemblaient à des résultats
+  réels — exactement le problème que l'invariant §10 P4 existe pour empêcher.
+  Tout ce qui s'affiche ici vient maintenant de /api/benchmarking/*.
+
+  Le CSS est scopé sous #page-benchmarking et préfixé `bm-` pour ne rien
+  toucher au style.css existant (pas de build step, §9). Les classes déjà
+  connues du projet — card, badge, btn-outline, red-text, green-text — sont
+  réutilisées telles quelles.
+-->
+
 <section id="page-benchmarking" class="tab-content">
-    <div class="card">
-        <div class="card-header-flex" style="margin-bottom: 20px;">
-            <h3><i class="fas fa-balance-scale red-text"></i> Model Benchmarks Directory</h3>
-            <button class="btn-outline"><i class="fas fa-download"></i> Export CSV</button>
-        </div>
-        <p style="color: #64748b; font-size: 14px; margin-bottom: 20px;">Comparison of baseline models vs. Ooredoo fine-tuned adapters across NLP and Speech tasks.</p>
-        
-        <table class="benchmark-table">
-            <thead>
-                <tr>
-                    <th>Model Configuration</th>
-                    <th>Task Type</th>
-                    <th>Primary Metric</th>
-                    <th>Latency (ms)</th>
-                    <th>VRAM (GB)</th>
-                    <th>Status</th>
-                </tr>
-            </thead>
-            <tbody>
-                <tr>
-                    <td><strong>TinyLlama-1.1B-Chat (Base)</strong></td>
-                    <td>LLM (Causal LM)</td>
-                    <td>16.82 (PPL)</td>
-                    <td>120 ms</td>
-                    <td>4.8 GB</td>
-                    <td><span class="badge gray-badge">Baseline</span></td>
-                </tr>
-                <tr class="highlight-row">
-                    <td><strong>Ooredoo-TinyLlama-LoRA-v1</strong></td>
-                    <td>LLM (Dialect QA)</td>
-                    <td><strong class="green-text">8.45 (PPL)</strong></td>
-                    <td>125 ms</td>
-                    <td>5.1 GB</td>
-                    <td><span class="badge green-badge">Deployed</span></td>
-                </tr>
-                <tr>
-                    <td><strong>openai/whisper-small (Base)</strong></td>
-                    <td>STT (Transcription)</td>
-                    <td>28.4% (WER)</td>
-                    <td>310 ms</td>
-                    <td>2.2 GB</td>
-                    <td><span class="badge gray-badge">Baseline</span></td>
-                </tr>
-                <tr class="highlight-row">
-                    <td><strong>Ooredoo-Whisper-TN-v2</strong></td>
-                    <td>STT (Tunisian Dialect)</td>
-                    <td><strong class="green-text">12.1% (WER)</strong></td>
-                    <td>320 ms</td>
-                    <td>2.4 GB</td>
-                    <td><span class="badge green-badge">Testing</span></td>
-                </tr>
-                <tr class="highlight-row">
-                    <td><strong>Ooredoo-VITS-TTS</strong></td>
-                    <td>TTS (Voice Synth)</td>
-                    <td><strong class="green-text">4.1 (MOS)</strong></td>
-                    <td>~450 ms</td>
-                    <td>3.5 GB</td>
-                    <td><span class="badge green-badge">Deployed</span></td>
-                </tr>
-            </tbody>
-        </table>
+
+  <style>
+    /* Palette: on prolonge celle du dashboard, on n'en invente pas une autre.
+       Rouge Ooredoo #ED1C24, gris slate #64748B / #E2E8F0 (mêmes valeurs que
+       les charts Phase 3 dans script.js). */
+    #page-benchmarking {
+      --bm-ink: #0F172A;
+      --bm-muted: #64748B;
+      --bm-line: #E2E8F0;
+      --bm-surface: #FFFFFF;
+      --bm-sunken: #F8FAFC;
+      --bm-red: #ED1C24;
+      --bm-green: #059669;
+      --bm-green-soft: #ECFDF5;
+      --bm-amber: #B45309;
+      --bm-amber-soft: #FFFBEB;
+      --bm-red-soft: #FEF2F2;
+    }
+
+    #page-benchmarking .bm-toolbar {
+      display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end;
+      padding-bottom: 18px; margin-bottom: 18px; border-bottom: 1px solid var(--bm-line);
+    }
+    #page-benchmarking .bm-field { display: flex; flex-direction: column; gap: 6px; }
+    #page-benchmarking .bm-field label {
+      font-size: 11px; font-weight: 700; letter-spacing: .06em;
+      text-transform: uppercase; color: var(--bm-muted);
+    }
+    #page-benchmarking .bm-field select,
+    #page-benchmarking .bm-field input {
+      height: 38px; padding: 0 12px; font-size: 13px;
+      border: 1px solid var(--bm-line); border-radius: 8px;
+      background: var(--bm-surface); color: var(--bm-ink); min-width: 190px;
+    }
+    #page-benchmarking .bm-field input:focus,
+    #page-benchmarking .bm-field select:focus {
+      outline: 2px solid var(--bm-red); outline-offset: 1px; border-color: var(--bm-red);
+    }
+    #page-benchmarking .bm-toolbar-spacer { flex: 1 1 auto; }
+
+    /* --- Layout deux colonnes ------------------------------------------ */
+    #page-benchmarking .bm-layout {
+      display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 20px; align-items: start;
+    }
+    @media (max-width: 1100px) { #page-benchmarking .bm-layout { grid-template-columns: 1fr; } }
+
+    /* --- Sélecteur de runs ---------------------------------------------- */
+    #page-benchmarking .bm-panel {
+      border: 1px solid var(--bm-line); border-radius: 12px;
+      background: var(--bm-surface); overflow: hidden;
+    }
+    #page-benchmarking .bm-panel-head {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 12px 14px; background: var(--bm-sunken); border-bottom: 1px solid var(--bm-line);
+      font-size: 12px; font-weight: 700; letter-spacing: .05em;
+      text-transform: uppercase; color: var(--bm-muted);
+    }
+    #page-benchmarking .bm-run-list { max-height: 560px; overflow-y: auto; }
+
+    #page-benchmarking .bm-run {
+      display: flex; gap: 10px; padding: 12px 14px;
+      border-bottom: 1px solid var(--bm-line); cursor: pointer;
+      transition: background .12s ease;
+    }
+    #page-benchmarking .bm-run:hover { background: var(--bm-sunken); }
+    #page-benchmarking .bm-run.is-selected { background: #FFF5F5; box-shadow: inset 3px 0 0 var(--bm-red); }
+    #page-benchmarking .bm-run.is-blocked { cursor: not-allowed; opacity: .72; background: var(--bm-red-soft); }
+    #page-benchmarking .bm-run input[type="checkbox"] { margin-top: 3px; accent-color: var(--bm-red); }
+    #page-benchmarking .bm-run-id {
+      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      font-size: 12px; font-weight: 600; color: var(--bm-ink); word-break: break-all;
+    }
+    #page-benchmarking .bm-run-meta { font-size: 11px; color: var(--bm-muted); margin-top: 3px; line-height: 1.5; }
+    #page-benchmarking .bm-run-why { font-size: 11px; color: var(--bm-red); margin-top: 4px; line-height: 1.45; }
+
+    /* --- Badges ---------------------------------------------------------- */
+    #page-benchmarking .bm-chip {
+      display: inline-block; padding: 2px 8px; border-radius: 999px;
+      font-size: 10px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase;
+    }
+    #page-benchmarking .bm-chip-ok { background: var(--bm-green-soft); color: var(--bm-green); }
+    #page-benchmarking .bm-chip-warn { background: var(--bm-amber-soft); color: var(--bm-amber); }
+    #page-benchmarking .bm-chip-bad { background: var(--bm-red-soft); color: var(--bm-red); }
+    #page-benchmarking .bm-chip-neutral { background: #F1F5F9; color: var(--bm-muted); }
+
+    /* --- Bandeau KPI ----------------------------------------------------- */
+    #page-benchmarking .bm-kpis {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 12px; margin-bottom: 20px;
+    }
+    #page-benchmarking .bm-kpi {
+      border: 1px solid var(--bm-line); border-radius: 12px; padding: 14px 16px; background: var(--bm-surface);
+    }
+    #page-benchmarking .bm-kpi-label {
+      font-size: 10px; font-weight: 700; letter-spacing: .07em;
+      text-transform: uppercase; color: var(--bm-muted);
+    }
+    #page-benchmarking .bm-kpi-value {
+      font-size: 26px; font-weight: 700; color: var(--bm-ink);
+      line-height: 1.15; margin-top: 6px; font-variant-numeric: tabular-nums;
+    }
+    #page-benchmarking .bm-kpi-sub {
+      font-size: 11px; color: var(--bm-muted); margin-top: 4px;
+      font-family: ui-monospace, Menlo, Consolas, monospace; word-break: break-all;
+    }
+
+    /* --- Tableau --------------------------------------------------------- */
+    #page-benchmarking .bm-table-wrap { overflow-x: auto; border: 1px solid var(--bm-line); border-radius: 12px; }
+    #page-benchmarking .bm-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    #page-benchmarking .bm-table th {
+      position: sticky; top: 0; background: var(--bm-sunken); z-index: 1;
+      padding: 10px 14px; text-align: right; white-space: nowrap;
+      font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase;
+      color: var(--bm-muted); border-bottom: 1px solid var(--bm-line); cursor: pointer; user-select: none;
+    }
+    #page-benchmarking .bm-table th:first-child { text-align: left; }
+    #page-benchmarking .bm-table th:hover { color: var(--bm-ink); }
+    #page-benchmarking .bm-table th .bm-sort { opacity: .35; margin-left: 4px; }
+    #page-benchmarking .bm-table th.is-sorted .bm-sort { opacity: 1; color: var(--bm-red); }
+    #page-benchmarking .bm-table td {
+      padding: 11px 14px; text-align: right; white-space: nowrap;
+      border-bottom: 1px solid var(--bm-line); font-variant-numeric: tabular-nums;
+    }
+    #page-benchmarking .bm-table td:first-child { text-align: left; }
+    #page-benchmarking .bm-table tbody tr:hover { background: var(--bm-sunken); }
+    /* Le "gagnant" d'une colonne: calculé par le backend (compare_runs.best),
+       jamais recalculé ici — le sens d'une métrique est un fait métier. */
+    #page-benchmarking .bm-win {
+      background: var(--bm-green-soft); color: var(--bm-green); font-weight: 700;
+    }
+    #page-benchmarking .bm-win::after { content: " ▲"; font-size: 9px; vertical-align: 1px; }
+    #page-benchmarking .bm-cell-empty { color: #CBD5E1; }
+    #page-benchmarking .bm-swatch {
+      display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 8px;
+    }
+
+    /* --- Bandeaux d'information ------------------------------------------ */
+    #page-benchmarking .bm-note {
+      display: flex; gap: 10px; padding: 11px 14px; border-radius: 10px;
+      font-size: 12.5px; line-height: 1.55; margin-bottom: 10px;
+    }
+    #page-benchmarking .bm-note-warn {
+      background: var(--bm-amber-soft); color: var(--bm-amber); border: 1px solid #FDE68A;
+    }
+    #page-benchmarking .bm-note-bad {
+      background: var(--bm-red-soft); color: var(--bm-red); border: 1px solid #FECACA;
+    }
+    #page-benchmarking .bm-note ul { margin: 4px 0 0 16px; padding: 0; }
+
+    /* --- Graphiques ------------------------------------------------------ */
+    #page-benchmarking .bm-charts {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+      gap: 16px; margin-top: 20px;
+    }
+    #page-benchmarking .bm-chart-card {
+      border: 1px solid var(--bm-line); border-radius: 12px; padding: 16px; background: var(--bm-surface);
+    }
+    #page-benchmarking .bm-chart-title {
+      font-size: 12px; font-weight: 700; letter-spacing: .05em;
+      text-transform: uppercase; color: var(--bm-muted); margin-bottom: 10px;
+    }
+
+    /* --- États vides ------------------------------------------------------ */
+    #page-benchmarking .bm-empty { padding: 56px 24px; text-align: center; color: var(--bm-muted); }
+    #page-benchmarking .bm-empty i { font-size: 34px; color: var(--bm-line); display: block; margin-bottom: 14px; }
+    #page-benchmarking .bm-empty h4 { color: var(--bm-ink); font-size: 15px; margin: 0 0 6px; }
+    #page-benchmarking .bm-empty p { font-size: 13px; margin: 0; }
+
+    @media (prefers-reduced-motion: reduce) {
+      #page-benchmarking * { transition: none !important; animation: none !important; }
+    }
+  </style>
+
+  <div class="card">
+
+    <!-- ============ Barre d'outils ============ -->
+    <div class="bm-toolbar">
+      <div class="bm-field">
+        <label for="bm-pipeline-type">Modalité</label>
+        <select id="bm-pipeline-type" onchange="onBenchmarkPipelineChange()">
+          <option value="stt">STT — Whisper</option>
+          <option value="llm">LLM — Causal LM</option>
+          <option value="tts">TTS — VITS/MMS</option>
+        </select>
+      </div>
+
+      <div class="bm-field">
+        <label for="bm-search">Filtrer les runs</label>
+        <input id="bm-search" type="search" placeholder="run_id, modèle, r=8…"
+               oninput="renderBenchmarkRunList()">
+      </div>
+
+      <div class="bm-field">
+        <label for="bm-filter-status">Afficher</label>
+        <select id="bm-filter-status" onchange="renderBenchmarkRunList()">
+          <option value="eligible">Runs comparables</option>
+          <option value="all">Tous (rejets inclus)</option>
+        </select>
+      </div>
+
+      <div class="bm-toolbar-spacer"></div>
+
+      <button class="btn-outline" onclick="loadBenchmarkRuns()">
+        <i class="fas fa-rotate"></i> Actualiser
+      </button>
+      <button class="btn-outline" id="bm-export-btn" onclick="exportBenchmarkCsv()" disabled>
+        <i class="fas fa-download"></i> Exporter en CSV
+      </button>
     </div>
+
+    <!-- ============ Corps ============ -->
+    <div class="bm-layout">
+
+      <!-- Colonne gauche: sélection -->
+      <div class="bm-panel">
+        <div class="bm-panel-head">
+          <span>Runs entraînés</span>
+          <span id="bm-run-count" class="bm-chip bm-chip-neutral">—</span>
+        </div>
+        <div class="bm-run-list" id="bm-run-list">
+          <div class="bm-empty" style="padding: 32px 16px;">
+            <i class="fas fa-spinner fa-spin"></i>
+            <p>Lecture de outputs/gold/…</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- Colonne droite: résultats -->
+      <div id="bm-results">
+        <div class="bm-empty" id="bm-empty-state">
+          <i class="fas fa-scale-balanced"></i>
+          <h4>Sélectionne au moins un run</h4>
+          <p>Les runs comparables sont ceux qui portent un <code>training_result.json</code>
+             avec des steps réellement exécutés.</p>
+        </div>
+
+        <div id="bm-comparison" style="display: none;">
+          <div id="bm-notes"></div>
+          <div class="bm-kpis" id="bm-kpis"></div>
+
+          <div class="bm-table-wrap">
+            <table class="bm-table" id="bm-table">
+              <thead><tr id="bm-table-head"></tr></thead>
+              <tbody id="bm-table-body"></tbody>
+            </table>
+          </div>
+
+          <div class="bm-charts" id="bm-charts"></div>
+        </div>
+      </div>
+
+    </div>
+  </div>
 </section>

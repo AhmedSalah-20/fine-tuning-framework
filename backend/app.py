@@ -7,6 +7,7 @@ import time
 import queue
 from pathlib import Path
 from datetime import datetime
+import uuid  # NOUVEAU bug #9 — mint training_run_id, distinct du dataset run_id
 import yaml
 import json
 import os
@@ -35,6 +36,7 @@ from src.base.training_runner import (
     set_active_runner,
     STATUS_IDLE,
 )
+from src.base import benchmark_service 
 
 # ==========================================
 # 1. LOGGING & APP INITIALIZATION
@@ -776,19 +778,39 @@ async def start_training(model_type: str, request: TrainingStartRequest):
         })
 
     # 2) ===== Phase 2: merge + validate + snapshot =====
-    # Now grounded in the real config_manager.py you shared — no more guessing.
-    # Real differences from my last (flagged) attempt, in order:
     #   - overrides go into the ConfigManager constructor, not a .merge() call
-    #     (there is no .merge()/.validate() method at all)
-    #   - apply_environment()/apply_preset() MUTATE the merged dict in place;
-    #     order matches the docstring's own usage example exactly
-    #   - "validation" IS build_lora_config()/build_quantization_config() —
-    #     they construct real peft.LoraConfig / BitsAndBytesConfig objects and
-    #     raise on a bad rank/target_modules combo; there's no separate call
-    #   - save_snapshot(run_id) takes no merged_config/environment args — it
-    #     reads self.merged() and self._environment internally, and already
-    #     returns a plain str path (os.path.join), not a Path
-    run_id = request.run_id
+    #   - apply_environment()/apply_preset() MUTATE the merged dict in place
+    #   - "validation" IS build_lora_config()/build_quantization_config()
+    #   - save_snapshot(run_id) reads self.merged()/self._environment internally
+    #
+    # --- BUG #9 FIX (§10) ------------------------------------------------
+    # `request.run_id` now means EXCLUSIVELY "which dataset" — renamed locally
+    # to make that explicit. It is never again used as a write path. Before
+    # this fix it was reused as BOTH the dataset selector AND the identity
+    # everything got written under, so N launches against the same dataset
+    # (e.g. sweeping lora_r) collided on the same outputs/gold/{type}/{run_id}/
+    # and outputs/adapters/{type}/{run_id}/, each overwriting the last.
+    dataset_run_id = request.run_id
+    dataset_gold_dir = Path("outputs") / "gold" / model_type / dataset_run_id
+
+    # Fail fast with a clear 400 instead of a FileNotFoundError surfacing
+    # several seconds later as an SSE `error` event mid-"loading_model" — the
+    # background thread's _load_gold_datasets() would raise this same check
+    # anyway, just much later and behind an extra round-trip.
+    if not (dataset_gold_dir / "train").exists():
+        return JSONResponse(status_code=400, content={
+            "status": "error",
+            "message": f"Aucune donnée Gold trouvée pour run_id={dataset_run_id!r} "
+                       f"({dataset_gold_dir}/train introuvable). Lance le Data Pipeline "
+                       f"pour ce type d'abord, ou choisis un autre run dans le menu déroulant.",
+        })
+
+    # NOUVEAU — identité propre à CE lancement, jamais réutilisée. Le format
+    # reprend celui des run_id existants (horodatage + suffixe hex) avec un
+    # infixe `_train_` pour qu'un simple `ls outputs/gold/{type}/` distingue
+    # un dossier "dataset" d'un dossier "training" d'un coup d'œil.
+    training_run_id = f"{model_type}_train_{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:6]}"
+
     try:
         manager = ConfigManager(model_type, _CONFIG_MAP[model_type], request.overrides)
         manager.apply_environment(request.environment)
@@ -797,7 +819,10 @@ async def start_training(model_type: str, request: TrainingStartRequest):
         manager.build_lora_config()
         manager.build_quantization_config()
         merged_config = manager.merged()
-        snapshot_path = manager.save_snapshot(run_id)
+        # CHANGÉ: training_run_id, pas dataset_run_id — lora_config.json doit
+        # vivre à côté de training_result.json sous LA MÊME identité (celle du
+        # training), pas sous celle du dataset partagé par plusieurs trainings.
+        snapshot_path = manager.save_snapshot(training_run_id)
     except Exception as e:
         logger.error(f"❌ Config validation error: {e}")
         return JSONResponse(status_code=400, content={"status": "error", "message": str(e)})
@@ -805,8 +830,9 @@ async def start_training(model_type: str, request: TrainingStartRequest):
     # 3) ===== Phase 3 =====
     runner = TrainingRunner(
         model_type=model_type,
-        run_id=run_id,
+        run_id=training_run_id,               # <-- CHANGÉ: identité de CE training
         config=merged_config,
+        source_gold_dir=str(dataset_gold_dir),  # <-- NOUVEAU: d'où lire train/val
     )
     set_active_runner(runner)
 
@@ -820,21 +846,31 @@ async def start_training(model_type: str, request: TrainingStartRequest):
         })
 
     # On garde `training_state` en phase avec le runner (même forme qu'avant,
-    # pour ne rien casser côté frontend Phase 2).
+    # pour ne rien casser côté frontend Phase 2) — `run_id` porte maintenant
+    # l'identité du TRAINING (cohérent avec ce que les frames SSE annoncent
+    # déjà, puisque TrainingRunner.push() utilise self.run_id). `source_run_id`
+    # est additif: rien d'existant ne le lisait, donc rien ne casse s'il est
+    # ignoré.
     training_state = {
         "active": True,
         "model_type": model_type,
-        "run_id": run_id,
+        "run_id": training_run_id,
+        "source_run_id": dataset_run_id,
         "status": runner.status,
         "started_at": runner.started_at,
     }
 
     # script.js's launchTraining() (~line 564) checks `data.status === "success"`
     # and reads `data.snapshot_path` — confirmed against your real frontend.
+    # It does NOT read `data.run_id` anywhere in that function (confirmed by
+    # re-reading it end to end) — SSE/status key off the single active-runner
+    # singleton (§8), not off matching this value — so returning the training's
+    # id here rather than the dataset's is safe with zero frontend changes.
     return JSONResponse(status_code=202, content={
         "status": "success",
         "message": "Entraînement lancé en arrière-plan.",
-        "run_id": run_id,
+        "run_id": training_run_id,
+        "source_run_id": dataset_run_id,
         "snapshot_path": snapshot_path,
         "stream_url": f"/api/training/stream/{model_type}",
         "training_status": runner.status_dict(),
@@ -974,6 +1010,153 @@ async def stop_training(model_type: str):
         "message": "Stop demandé — arrêt à la fin du step courant.",
         "training_status": training_status_dict,
     }
+
+# ==========================================
+# 11. PHASE 4 — BENCHMARKING
+# ==========================================
+# À COLLER dans backend/app.py, juste avant `@app.get("/api/health")`.
+#
+# Ajouter aussi en haut du fichier, à côté des autres imports src.* :
+#
+#     from src.base import benchmark_service
+#
+# Ces routes sont en lecture seule: aucun modèle chargé, aucun GPU touché.
+# Elles restent donc utilisables pendant qu'un entraînement tourne — c'est
+# volontaire, on veut pouvoir comparer les runs passés sans attendre.
+#
+# Comme /api/pipeline/* et /api/training/*, elles n'ont pas de contrôle de rôle
+# côté serveur (§8 CLAUDE.md) — même écart assumé, à traiter globalement le jour
+# où verify_admin() sera généralisé, pas au coup par coup ici.
+
+
+def _bad_model_type(model_type: str):
+    return JSONResponse(status_code=400, content={
+        "status": "error",
+        "message": f"Unknown model type: {model_type}",
+        "supported": list(benchmark_service.SUPPORTED_TYPES),
+    })
+
+
+def _parse_run_ids(run_ids: Optional[str]) -> list:
+    """`?run_ids=a,b,c` -> ['a','b','c'], dédupliqué, ordre préservé."""
+    if not run_ids:
+        return []
+    seen, out = set(), []
+    for raw in run_ids.split(","):
+        rid = raw.strip()
+        # Garde-fou path traversal: un run_id est un nom de dossier, pas un chemin.
+        if not rid or "/" in rid or "\\" in rid or rid.startswith("."):
+            continue
+        if rid not in seen:
+            seen.add(rid)
+            out.append(rid)
+    return out
+
+
+@app.get("/api/benchmarking/runs/{model_type}")
+async def benchmarking_list_runs(model_type: str, eligible_only: bool = False):
+    """
+    Liste tous les runs ENTRAÎNÉS de outputs/gold/{model_type}/ — c'est-à-dire
+    ceux qui portent un training_result.json. Un run Gold sans entraînement
+    n'apparaît pas: il appartient à l'onglet LoRA, pas au Benchmarking.
+
+    Chaque entrée porte `eligible` + `reason_labels`. L'invariant §10 P4 est
+    appliqué ici, pas dans le navigateur: un run à 0 step est marqué inéligible
+    côté serveur et le frontend ne peut pas l'inclure par erreur.
+    """
+    if model_type not in benchmark_service.SUPPORTED_TYPES:
+        return _bad_model_type(model_type)
+    try:
+        runs = benchmark_service.discover_runs(model_type, include_ineligible=not eligible_only)
+    except Exception as e:  # noqa: BLE001
+        logger.error(f"❌ Benchmarking discover error ({model_type}): {e}")
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+
+    return {
+        "status": "success",
+        "model_type": model_type,
+        "runs": runs,
+        "eligible_count": sum(1 for r in runs if r["eligible"]),
+        "primary_metric": benchmark_service.PRIMARY_METRIC.get(model_type),
+    }
+
+
+@app.get("/api/benchmarking/run/{model_type}/{run_id}")
+async def benchmarking_run_detail(model_type: str, run_id: str):
+    """Détail d'un run: métriques dérivées, hyperparamètres, séries complètes."""
+    if model_type not in benchmark_service.SUPPORTED_TYPES:
+        return _bad_model_type(model_type)
+    if not _parse_run_ids(run_id):
+        return JSONResponse(status_code=400, content={"status": "error", "message": "run_id invalide"})
+
+    if not benchmark_service.gold_dir(model_type, run_id).is_dir():
+        return JSONResponse(status_code=404, content={
+            "status": "error",
+            "message": f"Run introuvable: outputs/gold/{model_type}/{run_id}",
+        })
+
+    detail = benchmark_service.load_run(model_type, run_id)
+    detail.pop("_history", None)   # frames bruts: inutiles au frontend, gros en JSON
+    return {"status": "success", **detail}
+
+
+@app.get("/api/benchmarking/compare/{model_type}")
+async def benchmarking_compare(model_type: str, run_ids: str = ""):
+    """
+    Comparaison N runs: `?run_ids=stt_xxx,stt_yyy`.
+
+    GET et pas POST — comparer est une lecture, l'URL est partageable telle
+    quelle (on peut envoyer un lien vers une comparaison précise), et ça reste
+    cohérent avec le style d'API du reste du projet.
+
+    Comparaison inter-modalités volontairement impossible: le model_type est
+    dans le chemin. Une loss Whisper et une loss TinyLlama ne sont pas sur la
+    même échelle, les mettre dans un même tableau serait un faux.
+    """
+    if model_type not in benchmark_service.SUPPORTED_TYPES:
+        return _bad_model_type(model_type)
+
+    ids = _parse_run_ids(run_ids)
+    if not ids:
+        return JSONResponse(status_code=400, content={
+            "status": "error",
+            "message": "Aucun run sélectionné. Utilise ?run_ids=run_a,run_b",
+        })
+    if len(ids) > 12:
+        return JSONResponse(status_code=400, content={
+            "status": "error",
+            "message": f"{len(ids)} runs demandés — 12 maximum (au-delà, les courbes "
+                       f"superposées deviennent illisibles).",
+        })
+
+    try:
+        comparison = benchmark_service.compare_runs(model_type, ids)
+    except Exception as e:  # noqa: BLE001
+        logger.error(f"❌ Benchmarking compare error ({model_type}): {e}")
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+
+    return {"status": "success", **comparison}
+
+
+@app.get("/api/benchmarking/export/{model_type}")
+async def benchmarking_export_csv(model_type: str, run_ids: str = ""):
+    """Export CSV de la comparaison courante — y compris la liste des runs
+    rejetés avec leur motif, pour que le CSV soit auto-explicatif."""
+    if model_type not in benchmark_service.SUPPORTED_TYPES:
+        return _bad_model_type(model_type)
+
+    ids = _parse_run_ids(run_ids)
+    if not ids:
+        return JSONResponse(status_code=400, content={"status": "error", "message": "Aucun run sélectionné."})
+
+    comparison = benchmark_service.compare_runs(model_type, ids)
+    csv_text = benchmark_service.comparison_to_csv(comparison)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    return Response(
+        content=csv_text,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="benchmark_{model_type}_{stamp}.csv"'},
+    )
 
 
 @app.get("/api/health")
