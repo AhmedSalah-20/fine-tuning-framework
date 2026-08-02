@@ -20,7 +20,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.templating import Jinja2Templates
 from fastapi.responses import RedirectResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 
 # Setup System Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -36,7 +36,15 @@ from src.base.training_runner import (
     set_active_runner,
     STATUS_IDLE,
 )
-from src.base import benchmark_service 
+from src.base.grid_search_runner import (
+    GridSearchRunner,
+    STATUS_RUNNING,
+    get_active_sweep,
+    set_active_sweep,
+    sweep_is_active,
+    validate_cell_count,
+)
+from src.base import benchmark_service
 
 # ==========================================
 # 1. LOGGING & APP INITIALIZATION
@@ -146,11 +154,34 @@ class PipelineRequest(BaseModel):
 # run_id ties back to a Gold dataset already persisted by a Data Pipeline run
 # (§4.1 persistence.py). overrides mirrors advanced_config's shape above
 # (model:/peft:/training: only — dataset: config stays the Data Pipeline tab's job).
+#
+# CHANGÉ (bug #9, §10): `run_id` on the wire STILL means "which dataset" —
+# unchanged, so the frontend (script.js launchTraining(), the #lora-run-id
+# dropdown) needed zero changes. What changed is server-side only:
+# start_training() no longer reuses this value as the training's own write
+# identity. It now mints a fresh `training_run_id` per call and uses THIS
+# field purely to locate source_gold_dir. Multiple launches against the same
+# dataset (e.g. sweeping lora_r) now land in separate directories instead of
+# overwriting each other.
 class TrainingStartRequest(BaseModel):
     run_id: str
     environment: str = "local"          # "local" | "kaggle"
     preset: Optional[str] = None        # "conservative" | "dialect_adapted" | "aggressive" | None (custom)
     overrides: Dict[str, Any] = {}      # {"model": {...}, "peft": {...}, "training": {...}}
+
+
+# NEW (Phase 2.1 — Grid Search): body for POST /api/training/grid-search/start/{model_type}.
+# run_id is the SAME "which dataset" field as TrainingStartRequest.run_id — unchanged
+# meaning, unchanged wire shape (bug #9 kept run_id = dataset selector on purpose).
+# base_overrides = exactly what launchTraining() already builds today (the single-run
+# form's current values) — grid_axes overrides specific dotted keys per cell on top of it.
+# grid_axes example: {"peft.lora_r": [8, 16], "training.learning_rate": [0.0001, 0.00005]}
+class GridSearchStartRequest(BaseModel):
+    run_id: str
+    environment: str = "local"
+    preset: Optional[str] = None
+    base_overrides: Dict[str, Any] = {}
+    grid_axes: Dict[str, List[Any]] = {}
 
 # 🚨 زيد هذا هنا باش FastAPI يفهم الـ Credentials
 class LoginCredentials(BaseModel):
@@ -777,11 +808,35 @@ async def start_training(model_type: str, request: TrainingStartRequest):
             "active": active.status_dict(),
         })
 
+    # 1b) NOUVEAU Phase 2.1 — même garde-fou pour un sweep de Grid Search.
+    # Fenêtre de course réelle sans ce check: entre deux cellules d'un sweep,
+    # get_active_runner() pointe vers la cellule PRÉCÉDENTE, déjà terminée
+    # (is_running() == False) — le check ci-dessus la laisserait passer, un
+    # lancement normal pourrait alors voler le slot _ACTIVE_RUNNER juste avant
+    # que l'orchestrateur ne démarre sa cellule suivante, et les deux
+    # entreraient en collision sur le même GPU. sweep_is_active() vérifie le
+    # THREAD du sweep, pas une cellule individuelle — couvre donc aussi cette
+    # fenêtre entre cellules, pas seulement pendant qu'une cellule tourne.
+    if sweep_is_active():
+        return JSONResponse(status_code=409, content={
+            "status": "error",
+            "message": "Un Grid Search est en cours. Arrête-le avant de lancer un training normal.",
+            "active_sweep": get_active_sweep().status_dict(),
+        })
+
     # 2) ===== Phase 2: merge + validate + snapshot =====
+    # Now grounded in the real config_manager.py you shared — no more guessing.
+    # Real differences from my last (flagged) attempt, in order:
     #   - overrides go into the ConfigManager constructor, not a .merge() call
-    #   - apply_environment()/apply_preset() MUTATE the merged dict in place
-    #   - "validation" IS build_lora_config()/build_quantization_config()
-    #   - save_snapshot(run_id) reads self.merged()/self._environment internally
+    #     (there is no .merge()/.validate() method at all)
+    #   - apply_environment()/apply_preset() MUTATE the merged dict in place;
+    #     order matches the docstring's own usage example exactly
+    #   - "validation" IS build_lora_config()/build_quantization_config() —
+    #     they construct real peft.LoraConfig / BitsAndBytesConfig objects and
+    #     raise on a bad rank/target_modules combo; there's no separate call
+    #   - save_snapshot(run_id) takes no merged_config/environment args — it
+    #     reads self.merged() and self._environment internally, and already
+    #     returns a plain str path (os.path.join), not a Path
     #
     # --- BUG #9 FIX (§10) ------------------------------------------------
     # `request.run_id` now means EXCLUSIVELY "which dataset" — renamed locally
@@ -875,6 +930,150 @@ async def start_training(model_type: str, request: TrainingStartRequest):
         "stream_url": f"/api/training/stream/{model_type}",
         "training_status": runner.status_dict(),
     })
+
+
+# ==========================================
+# PHASE 2.1 — GRID SEARCH
+# ==========================================
+# Trois routes, symétriques aux trois de Phase 3 (start/status/stop), mais au
+# niveau du SWEEP plutôt que d'une cellule individuelle. Chaque cellule est un
+# TrainingRunner tout à fait normal — ces routes ne dupliquent RIEN de
+# /api/training/stream/{type} ou /api/training/status/{type}, qui continuent
+# de fonctionner tels quels pour observer la cellule ACTUELLEMENT active.
+#
+# ⚠️ Je n'ai pas le corps de GET /api/training/stream/{model_type} sous les
+# yeux dans cette session — seulement sa présence dans la liste des routes.
+# Je ne sais donc pas avec certitude si un EventSource déjà ouvert "suit"
+# automatiquement un changement de runner actif, ou reste accroché à l'ancien.
+# Design volontairement robuste aux DEUX cas: le frontend reconnecte
+# explicitement son EventSource à chaque fois que /grid-search/status révèle
+# un current_training_run_id différent du précédent (polling, pas de
+# dépendance à un comportement de reconnexion que je n'ai pas vérifié). Si le
+# stream suit déjà tout seul, cette reconnexion est une redondance inoffensive
+# — jamais un bug dans un sens comme dans l'autre.
+
+@app.post("/api/training/grid-search/start/{model_type}")
+async def grid_search_start(model_type: str, request: GridSearchStartRequest):
+    if model_type not in _CONFIG_MAP:
+        return JSONResponse(status_code=400, content={
+            "status": "error", "message": f"Unknown model type: {model_type}",
+        })
+
+    # Même paire de garde-fous que start_training(), dans le même ordre —
+    # un sweep ne doit démarrer ni pendant un training normal, ni pendant un
+    # AUTRE sweep déjà en cours (le singleton est global, pas par type — un
+    # seul GPU, §2).
+    active = get_active_runner()
+    if active is not None and active.is_running():
+        return JSONResponse(status_code=409, content={
+            "status": "error",
+            "message": "Un entraînement est déjà en cours. Arrête-le avant de lancer un Grid Search.",
+            "active": active.status_dict(),
+        })
+    if sweep_is_active():
+        return JSONResponse(status_code=409, content={
+            "status": "error",
+            "message": "Un autre Grid Search est déjà en cours.",
+            "active_sweep": get_active_sweep().status_dict(),
+        })
+
+    dataset_run_id = request.run_id
+    dataset_gold_dir = Path("outputs") / "gold" / model_type / dataset_run_id
+    if not (dataset_gold_dir / "train").exists():
+        return JSONResponse(status_code=400, content={
+            "status": "error",
+            "message": f"Aucune donnée Gold trouvée pour run_id={dataset_run_id!r} "
+                       f"({dataset_gold_dir}/train introuvable). Lance le Data Pipeline "
+                       f"pour ce type d'abord, ou choisis un autre run dans le menu déroulant.",
+        })
+
+    # Compte AVANT de construire le sweep — un garde-fou dur vérifié avant
+    # tout lancement, pas juste documenté (§10 P4 fail-loud convention, même
+    # philosophie appliquée ici).
+    from src.base.grid_search_runner import expand_grid
+    preview_cells = expand_grid(request.base_overrides, request.grid_axes)
+    count_error = validate_cell_count(len(preview_cells))
+    if count_error:
+        return JSONResponse(status_code=400, content={"status": "error", "message": count_error})
+
+    sweep = GridSearchRunner(
+        model_type=model_type,
+        dataset_run_id=dataset_run_id,
+        source_gold_dir=str(dataset_gold_dir),
+        environment=request.environment,
+        preset=request.preset,
+        base_overrides=request.base_overrides,
+        grid_axes=request.grid_axes,
+        config_map=_CONFIG_MAP[model_type],
+    )
+    set_active_sweep(sweep)
+
+    try:
+        sweep.start()
+    except Exception as exc:
+        set_active_sweep(None)
+        return JSONResponse(status_code=500, content={
+            "status": "error", "message": f"Démarrage du sweep impossible: {exc}",
+        })
+
+    # NOUVEAU — attend que la cellule 1 soit RÉELLEMENT enregistrée comme
+    # active runner avant de répondre. Sans ça, le frontend appelle
+    # startRealTrainingStream() dès qu'il reçoit cette réponse, et
+    # get_active_runner() peut encore être None: la construction du
+    # ConfigManager + save_snapshot() tournent sur le thread du sweep, en
+    # parallèle, pas garanties terminées avant que cette route ne réponde.
+    # stream_training() renverrait alors 404 — et EventSource NE RÉESSAIE
+    # JAMAIS tout seul sur un échec HTTP. La fenêtre est TIMING-DÉPENDANTE:
+    # une fois torch/peft déjà importés (chaud, après plusieurs runs dans le
+    # même process), la course peut se résoudre favorablement par chance —
+    # ce n'est pas une preuve que le bug est absent, juste qu'on a eu de la
+    # chance cette fois. Vérifie EXACTEMENT la condition que stream_training()
+    # lui-même teste (get_active_runner()), pas un proxy comme
+    # sweep.current_training_run_id, qui est réglé PLUS TÔT (avant même la
+    # construction de ConfigManager) et ne garantit donc rien ici.
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        active = get_active_runner()
+        if (active is not None and active.model_type == model_type) or sweep.status != STATUS_RUNNING:
+            break
+        await asyncio.sleep(0.05)
+
+    return JSONResponse(status_code=202, content={
+        "status": "success",
+        "message": f"Grid Search lancé — {sweep.total} run(s) en file, séquentiels.",
+        "sweep_id": sweep.sweep_id,
+        "source_run_id": dataset_run_id,
+        "total": sweep.total,
+        "stream_url": f"/api/training/stream/{model_type}",
+        "sweep_status": sweep.status_dict(),
+    })
+
+
+@app.get("/api/training/grid-search/status/{model_type}")
+async def grid_search_status(model_type: str):
+    """Polling — le frontend l'interroge pour savoir quand reconnecter son
+    EventSource (voir note en tête de section) et pour peupler une barre de
+    progression "cellule X / N"."""
+    sweep = get_active_sweep()
+    if sweep is None:
+        return {"status": "success", "active": False}
+    return {"status": "success", "active": True, **sweep.status_dict()}
+
+
+@app.post("/api/training/grid-search/stop/{model_type}")
+async def grid_search_stop(model_type: str):
+    """Arrête la cellule en cours PUIS annule toute la file restante —
+    différent du bouton "Stop Training" existant, qui arrête seulement la
+    cellule en cours et laisse le sweep enchaîner sur la suivante. Les deux
+    comportements sont volontaires, voir GridSearchRunner.stop()."""
+    sweep = get_active_sweep()
+    if sweep is None or not sweep.is_running():
+        return JSONResponse(status_code=404, content={
+            "status": "error", "message": "Aucun Grid Search actif.",
+        })
+    sweep.stop()
+    return {"status": "success", "message": "Arrêt demandé — la cellule en cours finit, puis le sweep s'arrête.",
+            "sweep_status": sweep.status_dict()}
 
 
 # --- utile pour débugger / polling de secours ---------------------------------
@@ -1011,23 +1210,13 @@ async def stop_training(model_type: str):
         "training_status": training_status_dict,
     }
 
-# ==========================================
-# 11. PHASE 4 — BENCHMARKING
-# ==========================================
-# À COLLER dans backend/app.py, juste avant `@app.get("/api/health")`.
-#
-# Ajouter aussi en haut du fichier, à côté des autres imports src.* :
-#
-#     from src.base import benchmark_service
-#
-# Ces routes sont en lecture seule: aucun modèle chargé, aucun GPU touché.
-# Elles restent donc utilisables pendant qu'un entraînement tourne — c'est
-# volontaire, on veut pouvoir comparer les runs passés sans attendre.
-#
-# Comme /api/pipeline/* et /api/training/*, elles n'ont pas de contrôle de rôle
-# côté serveur (§8 CLAUDE.md) — même écart assumé, à traiter globalement le jour
-# où verify_admin() sera généralisé, pas au coup par coup ici.
 
+# ==========================================
+# PHASE 4 — BENCHMARKING
+# ==========================================
+# Lecture seule: aucun modèle chargé, aucun GPU touché — utilisable même
+# pendant qu'un entraînement ou un sweep tourne. Même écart de contrôle de
+# rôle que /api/pipeline/* et /api/training/* (§8) — non traité ici.
 
 def _bad_model_type(model_type: str):
     return JSONResponse(status_code=400, content={
@@ -1038,13 +1227,11 @@ def _bad_model_type(model_type: str):
 
 
 def _parse_run_ids(run_ids: Optional[str]) -> list:
-    """`?run_ids=a,b,c` -> ['a','b','c'], dédupliqué, ordre préservé."""
     if not run_ids:
         return []
     seen, out = set(), []
     for raw in run_ids.split(","):
         rid = raw.strip()
-        # Garde-fou path traversal: un run_id est un nom de dossier, pas un chemin.
         if not rid or "/" in rid or "\\" in rid or rid.startswith("."):
             continue
         if rid not in seen:
@@ -1055,15 +1242,6 @@ def _parse_run_ids(run_ids: Optional[str]) -> list:
 
 @app.get("/api/benchmarking/runs/{model_type}")
 async def benchmarking_list_runs(model_type: str, eligible_only: bool = False):
-    """
-    Liste tous les runs ENTRAÎNÉS de outputs/gold/{model_type}/ — c'est-à-dire
-    ceux qui portent un training_result.json. Un run Gold sans entraînement
-    n'apparaît pas: il appartient à l'onglet LoRA, pas au Benchmarking.
-
-    Chaque entrée porte `eligible` + `reason_labels`. L'invariant §10 P4 est
-    appliqué ici, pas dans le navigateur: un run à 0 step est marqué inéligible
-    côté serveur et le frontend ne peut pas l'inclure par erreur.
-    """
     if model_type not in benchmark_service.SUPPORTED_TYPES:
         return _bad_model_type(model_type)
     try:
@@ -1083,7 +1261,6 @@ async def benchmarking_list_runs(model_type: str, eligible_only: bool = False):
 
 @app.get("/api/benchmarking/run/{model_type}/{run_id}")
 async def benchmarking_run_detail(model_type: str, run_id: str):
-    """Détail d'un run: métriques dérivées, hyperparamètres, séries complètes."""
     if model_type not in benchmark_service.SUPPORTED_TYPES:
         return _bad_model_type(model_type)
     if not _parse_run_ids(run_id):
@@ -1096,23 +1273,12 @@ async def benchmarking_run_detail(model_type: str, run_id: str):
         })
 
     detail = benchmark_service.load_run(model_type, run_id)
-    detail.pop("_history", None)   # frames bruts: inutiles au frontend, gros en JSON
+    detail.pop("_history", None)
     return {"status": "success", **detail}
 
 
 @app.get("/api/benchmarking/compare/{model_type}")
 async def benchmarking_compare(model_type: str, run_ids: str = ""):
-    """
-    Comparaison N runs: `?run_ids=stt_xxx,stt_yyy`.
-
-    GET et pas POST — comparer est une lecture, l'URL est partageable telle
-    quelle (on peut envoyer un lien vers une comparaison précise), et ça reste
-    cohérent avec le style d'API du reste du projet.
-
-    Comparaison inter-modalités volontairement impossible: le model_type est
-    dans le chemin. Une loss Whisper et une loss TinyLlama ne sont pas sur la
-    même échelle, les mettre dans un même tableau serait un faux.
-    """
     if model_type not in benchmark_service.SUPPORTED_TYPES:
         return _bad_model_type(model_type)
 
@@ -1140,8 +1306,6 @@ async def benchmarking_compare(model_type: str, run_ids: str = ""):
 
 @app.get("/api/benchmarking/export/{model_type}")
 async def benchmarking_export_csv(model_type: str, run_ids: str = ""):
-    """Export CSV de la comparaison courante — y compris la liste des runs
-    rejetés avec leur motif, pour que le CSV soit auto-explicatif."""
     if model_type not in benchmark_service.SUPPORTED_TYPES:
         return _bad_model_type(model_type)
 

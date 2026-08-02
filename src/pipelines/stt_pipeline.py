@@ -5,7 +5,7 @@ from datasets import load_dataset, Audio
 from transformers import WhisperProcessor
 from src.base.base_pipeline import BasePipeline
 from src.base.data_sources import load_by_source, resolve_audio_column
-from src.base.text_utils import fix_encoding
+from src.base.text_utils import fix_encoding, find_empty_columns
 
 class STTPipeline(BasePipeline):
     def __init__(self, config):
@@ -102,7 +102,19 @@ class STTPipeline(BasePipeline):
         cfg = self.config["dataset"]
         text_col = cfg["text_column"]
         audio_col = cfg.get("audio_column", "audio")
-        
+
+        if cfg.get("drop_empty_columns", False):
+            if self.dropped_empty_columns is None:
+                self.dropped_empty_columns = find_empty_columns(
+                    dataset, protected_columns={audio_col, text_col}
+                )
+                if self.dropped_empty_columns:
+                    print(f"🗑️ Dropping empty column(s): {self.dropped_empty_columns}")
+            if self.dropped_empty_columns:
+                to_drop = [c for c in self.dropped_empty_columns if c in dataset.column_names]
+                if to_drop:
+                    dataset = dataset.remove_columns(to_drop)
+        # -----------------------------------------------------------------------
         remove_punct = cfg.get("remove_punctuation", True)
         lower_case = cfg.get("lowercase", True)
         fix_enc = cfg.get("fix_encoding", True)

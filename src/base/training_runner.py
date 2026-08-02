@@ -25,13 +25,13 @@ from __future__ import annotations
 
 import gc
 import json
-import uuid
 import queue
 import threading
 import time
 import traceback
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
 from transformers import TrainerCallback
 
 # ---------------------------------------------------------------------------
@@ -250,6 +250,7 @@ class TrainingRunner:
         gold_dir: Optional[str] = None,
         output_dir: Optional[str] = None,
         source_gold_dir: Optional[str] = None,
+        sweep_id: Optional[str] = None,
         trainer_cls=None,
     ):
         self.model_type = (model_type or "").lower().strip()
@@ -274,6 +275,15 @@ class TrainingRunner:
         # it (tests, a future CLI, etc.) keeps the old single-directory behaviour
         # unchanged — nothing breaks if a caller doesn't know about this split.
         self.source_gold_dir = Path(source_gold_dir) if source_gold_dir else self.gold_dir
+
+        # --- Phase 2.1 (Grid Search) ---
+        # None for a normal single launch (the overwhelming majority of runs).
+        # Set by GridSearchRunner when this TrainingRunner is one cell of a
+        # sweep — lets Benchmarking group N runs that share a sweep_id, the
+        # same additive lineage pattern as source_run_id (bug #9): a field
+        # that's None for every run today and populated only once the feature
+        # writing it actually exists.
+        self.sweep_id = sweep_id
 
         self._trainer_cls = trainer_cls
 
@@ -620,6 +630,13 @@ class TrainingRunner:
                 # partagent le même Gold dataset — utile pour Benchmarking
                 # (regrouper par dataset) et pour le débogage.
                 "source_run_id": self.source_gold_dir.name,
+                # --- NOUVEAU Phase 2.1 (Grid Search lineage) ---
+                # None pour tout run avant cette fonctionnalité et pour tout
+                # lancement normal (single) après — seulement non-None pour une
+                # cellule lancée par GridSearchRunner. Aucun changement requis
+                # côté benchmark_service.py: load_run() renvoie déjà le dict
+                # JSON complet tel quel (même constat que source_run_id).
+                "sweep_id": self.sweep_id,
             }
             (self.gold_dir / "training_result.json").write_text(
                 json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"

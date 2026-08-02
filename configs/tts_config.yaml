@@ -14,6 +14,7 @@ dataset:
   train_split: "train"
   test_split: "test"
   val_size: 300
+  drop_empty_columns: false
 
   # Colonnes confirmées (CLAUDE.md §7.3): le corpus est manuellement
   # diacritisé — tgt_text_without_diacritization est la version SANS

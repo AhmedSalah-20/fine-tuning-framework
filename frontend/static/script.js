@@ -509,21 +509,14 @@ function updateLoraSummary() {
         `Config: <strong>r=${r} · α=${alpha} · ${modules.length} modules · ${epochs} epochs · ${precision} · ${use4bit ? '4-bit NF4' : 'no quantization'}</strong>`;
 }
 
-async function launchTraining(event) {
-    event.preventDefault();
-
-    const pipelineType = document.getElementById('lora-pipeline-type').value;
-    const runId = document.getElementById('lora-run-id').value.trim();
-    const statusEl = document.getElementById('lora-status-text');
-
-    if (!runId) {
-        alert("No Gold Run ID selected — run the Data Pipeline for this pipeline type first, then reopen this tab.");
-        return;
-    }
-
+// NOUVEAU Phase 2.1 — extrait de l'intérieur de launchTraining() tel quel
+// (mêmes lectures DOM, même forme d'objet), pour que Grid Search puisse
+// construire le MÊME overrides "de base" sans dupliquer cette logique.
+// launchTraining() ci-dessous ne fait plus QUE l'appeler — comportement du
+// lancement simple strictement inchangé, refactor pur.
+function collectBaseOverrides(pipelineType) {
     const precision = document.getElementById('lora-precision').value; // 'bf16' | 'fp16' | 'fp32'
-
-    const overrides = {
+    return {
         model: {
             model_id: document.getElementById('lora-model-id').value,
             use_flash_attention_2: document.getElementById('lora-flash-attn').checked,
@@ -544,6 +537,22 @@ async function launchTraining(event) {
             collectLoraTrainingFields(pipelineType), // epochs, batch sizes, lr, warmup, eval/save cadence, etc.
         ),
     };
+}
+
+async function launchTraining(event) {
+    event.preventDefault();
+
+    const pipelineType = document.getElementById('lora-pipeline-type').value;
+    const runId = document.getElementById('lora-run-id').value.trim();
+    const statusEl = document.getElementById('lora-status-text');
+
+    if (!runId) {
+        alert("No Gold Run ID selected — run the Data Pipeline for this pipeline type first, then reopen this tab.");
+        return;
+    }
+
+    const precision = document.getElementById('lora-precision').value; // 'bf16' | 'fp16' | 'fp32'
+    const overrides = collectBaseOverrides(pipelineType); // CHANGÉ: appelle le helper extrait, même résultat qu'avant
 
     statusEl.innerHTML = "⏳ Validating & snapshotting config...";
     statusEl.style.color = "#3b82f6";
@@ -595,6 +604,214 @@ async function launchTraining(event) {
         statusEl.style.color = "#dc2626";
     }
 }
+
+// ==========================================
+// PHASE 2.1 — GRID SEARCH (frontend)
+// ==========================================
+// Panneau ADDITIF, pas un retrofit des champs existants. #lora-rank et le
+// champ Learning Rate rendu par TRAINING_SCHEMA (id cfg_training_learning_rate,
+// confirmé dans collectLoraTrainingFields() ci-dessus) restent le lancement
+// simple normal, inchangés. Les 2 nouveaux champs ci-dessous sont des AXES DE
+// SWEEP OPTIONNELS superposés par-dessus — vide = pas de sweep sur cet axe,
+// la valeur du champ simple au-dessus fait foi (ConfigManager.apply_*() ne
+// fait que COMBLER les clés absentes, jamais écraser une clé présente — même
+// logique déjà en place pour presets/environment, §6.1).
+
+let gridSearchPollHandle = null;
+let gridSearchLastSeenCellId = null;
+
+function parseGridValues(rawText, isFloat) {
+    if (!rawText || !rawText.trim()) return null; // null = "pas de sweep, utilise la valeur unique"
+    return rawText.split(',')
+        .map(s => s.trim())
+        .filter(Boolean)
+        .map(s => isFloat ? parseFloat(s) : parseInt(s, 10))
+        .filter(v => !isNaN(v));
+}
+
+// Construit UNIQUEMENT les axes explicitement remplis — le backend
+// (expand_grid) traite un axe absent comme "garde la valeur de base_overrides",
+// donc pas besoin d'envoyer un axe à une seule valeur ici.
+function collectGridAxes() {
+    const axes = {};
+    const rValues = parseGridValues(document.getElementById('grid-values-lora_r').value, false);
+    if (rValues && rValues.length) axes['peft.lora_r'] = rValues;
+    const lrValues = parseGridValues(document.getElementById('grid-values-learning_rate').value, true);
+    if (lrValues && lrValues.length) axes['training.learning_rate'] = lrValues;
+    return axes;
+}
+
+// Aperçu CÔTÉ FRONTEND uniquement, pour un compteur réactif dans l'UI — ce
+// N'EST PAS le calcul qui compte: le backend recalcule le produit cartésien
+// lui-même dans expand_grid() et c'est CE résultat qui est réellement lancé.
+function previewGridComboCount() {
+    const axes = collectGridAxes();
+    const counts = Object.values(axes).map(v => v.length);
+    return counts.length ? counts.reduce((a, b) => a * b, 1) : 1;
+}
+
+function onGridSearchToggle() {
+    const enabled = document.getElementById('grid-search-enabled').checked;
+    document.getElementById('grid-search-fields').style.opacity = enabled ? '1' : '0.5';
+    document.querySelectorAll('#grid-search-fields input').forEach(el => { el.disabled = !enabled; });
+    document.getElementById('single-launch-btn').style.display = enabled ? 'none' : 'inline-flex';
+    document.getElementById('grid-search-launch-btn').style.display = enabled ? 'inline-flex' : 'none';
+    updateGridSearchSummary();
+}
+
+function updateGridSearchSummary() {
+    const enabled = document.getElementById('grid-search-enabled').checked;
+    const summaryEl = document.getElementById('grid-search-summary');
+    if (!enabled) { summaryEl.textContent = ''; return; }
+    const count = previewGridComboCount();
+    summaryEl.innerHTML = count > 1
+        ? `<strong>${count}</strong> run(s) queued — sequential, one at a time.`
+        : `Fill in at least one axis with 2+ comma-separated values to sweep — currently just 1 run.`;
+}
+
+async function launchGridSearch(event) {
+    event.preventDefault();
+
+    const pipelineType = document.getElementById('lora-pipeline-type').value;
+    const runId = document.getElementById('lora-run-id').value.trim();
+    const statusEl = document.getElementById('lora-status-text');
+
+    if (!runId) {
+        alert("No Gold Run ID selected — run the Data Pipeline for this pipeline type first, then reopen this tab.");
+        return;
+    }
+
+    const gridAxes = collectGridAxes();
+    const previewCount = previewGridComboCount();
+    if (previewCount < 2) {
+        alert("Grid Search needs at least 2 combinations — give at least one axis 2+ comma-separated values, or use the normal Launch Training button for a single run.");
+        return;
+    }
+    if (previewCount > 20 && !confirm(`${previewCount} runs queued — sequential on the GTX 1050, this could take a while. Continue?`)) {
+        return;
+    }
+
+    const baseOverrides = collectBaseOverrides(pipelineType);
+
+    statusEl.innerHTML = `⏳ Queuing grid search (${previewCount} combination(s))...`;
+    statusEl.style.color = "#3b82f6";
+
+    try {
+        const res = await fetch(`/api/training/grid-search/start/${pipelineType}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                run_id: runId,
+                environment: document.getElementById('lora-environment').value,
+                preset: loraSelectedPreset,
+                base_overrides: baseOverrides,
+                grid_axes: gridAxes,
+            }),
+        });
+        const data = await res.json();
+
+        if (data.status === "success") {
+            statusEl.innerHTML = `✅ Grid search queued — <code>${data.sweep_id}</code>, ${data.total} run(s)`;
+            statusEl.style.color = "#16a34a";
+            switchTab('training');
+            gridSearchLastSeenCellId = null;
+            startRealTrainingStream(pipelineType); // cellule 1 — même chemin qu'un lancement simple
+            startGridSearchPolling(pipelineType);
+        } else {
+            statusEl.innerHTML = "❌ " + data.message;
+            statusEl.style.color = "#dc2626";
+        }
+    } catch (err) {
+        statusEl.innerHTML = "❌ Connection failed: " + err.message;
+        statusEl.style.color = "#dc2626";
+    }
+}
+
+// ⚠️ Je n'ai pas vu le corps de startRealTrainingStream() dans cette session
+// — seulement ses appels. Je ne sais donc pas avec certitude si elle ferme
+// déjà une connexion EventSource précédente avant d'en ouvrir une nouvelle.
+// Design volontairement robuste aux deux cas: si elle le fait déjà, cet appel
+// répété à chaque changement de cellule est juste redondant, jamais un bug.
+// Si elle ne le fait PAS, c'est une propriété préexistante de cette fonction
+// (pas quelque chose que ce patch introduit) — à vérifier/renforcer une fois
+// script.js relu en entier pour cette fonction précise.
+function startGridSearchPolling(pipelineType) {
+    if (gridSearchPollHandle) clearInterval(gridSearchPollHandle);
+
+    gridSearchPollHandle = setInterval(async () => {
+        try {
+            const res = await fetch(`/api/training/grid-search/status/${pipelineType}`);
+            const data = await res.json();
+            if (!data.active) {
+                clearInterval(gridSearchPollHandle);
+                gridSearchPollHandle = null;
+                return;
+            }
+
+            // Nouvelle cellule détectée depuis le dernier poll -> reconnecter
+            // le flux SSE pour suivre CETTE cellule en direct.
+            //
+            // BUG CORRIGÉ: la toute PREMIÈRE observation ne doit JAMAIS
+            // reconnecter. launchGridSearch() a déjà ouvert le stream pour la
+            // cellule 1 directement, quelques lignes plus haut — avant ce
+            // correctif, gridSearchLastSeenCellId valait encore `null` au 1er
+            // poll (~3s après le lancement), donc l'id de la cellule 1 semblait
+            // "nouveau" et déclenchait un reconnect (close+reopen) d'une
+            // connexion qui venait TOUT JUSTE de s'ouvrir — bien avant le
+            // premier vrai step (26s+ dans un run STT typique). Le close
+            // client-side ne tue pas instantanément le générateur SSE
+            // server-side (is_disconnected() n'est vérifié qu'une fois par
+            // itération de boucle), donc pendant cette fenêtre les deux
+            // générateurs pouvaient se disputer runner.queue.get_nowait() sur
+            // la MÊME queue — exactement le risque déjà documenté en §8
+            // ("SSE live tail is single-reader... deux lecteurs se partagent
+            // les frames"), sauf que cette fois provoqué par CE code, pas par
+            // un 2e onglet navigateur. Résultat observé: stream mort, "Stream
+            // connection interrupted — retrying...", plus aucune frame après,
+            // alors que l'entraînement continuait normalement côté serveur.
+            //
+            // Fix: la 1ère observation ENREGISTRE seulement — aucun appel à
+            // startRealTrainingStream(). Seul un changement RÉEL d'id (une
+            // vraie transition de cellule) reconnecte désormais.
+            if (data.current_training_run_id) {
+                if (gridSearchLastSeenCellId === null) {
+                    gridSearchLastSeenCellId = data.current_training_run_id;
+                } else if (data.current_training_run_id !== gridSearchLastSeenCellId) {
+                    gridSearchLastSeenCellId = data.current_training_run_id;
+                    startRealTrainingStream(pipelineType);
+                }
+            }
+
+            const terminal = ['completed', 'stopped', 'error'].includes(data.status);
+            if (terminal) {
+                clearInterval(gridSearchPollHandle);
+                gridSearchPollHandle = null;
+                const statusEl = document.getElementById('lora-status-text');
+                if (statusEl) {
+                    statusEl.innerHTML = `Grid search ${data.status} — ${data.completed}/${data.total} run(s) finished.`;
+                }
+            }
+        } catch (err) {
+            // Un poll raté isolé ne doit pas arrêter le suivi — la prochaine
+            // itération réessaiera dans 3s. Mêmes principes de robustesse
+            // réseau que le stream SSE existant (§10 P3 bug C).
+        }
+    }, 3000);
+}
+
+async function stopGridSearch() {
+    const pipelineType = document.getElementById('lora-pipeline-type').value;
+    try {
+        const res = await fetch(`/api/training/grid-search/stop/${pipelineType}`, { method: "POST" });
+        const data = await res.json();
+        const statusEl = document.getElementById('lora-status-text');
+        if (statusEl) {
+            statusEl.innerHTML = data.status === "success" ? "⏳ " + data.message : "❌ " + data.message;
+        }
+    } catch (err) {
+        alert("Connection failed: " + err.message);
+    }
+}
 // ==========================================
 // 1. GESTION DES ONGLETS (NAVIGATION)
 // ==========================================
@@ -634,6 +851,12 @@ function switchTab(tabId) {
     // instead, since config.html has no dropdown wired at page-load time.
     if (tabId === 'config') {
         initLoraTab();
+    }
+
+    // NEW (Phase 4): hydrate Benchmarking every time it's opened, same
+    // trigger pattern as the config tab above.
+    if (tabId === 'benchmarking') {
+        initBenchmarkingTab();
     }
 
     // 4. Highlight clicked button (kenu mawjoud)
@@ -1681,36 +1904,27 @@ function toggleAdvancedSettings() {
     }
 }
 // ==========================================
-// 6. PHASE 4 — BENCHMARKING
+// PHASE 4 — BENCHMARKING
 // ==========================================
-// À COLLER à la fin de frontend/static/script.js.
-//
-// ⚠️ UNE SEULE modification dans le code existant: dans switchTab(), à côté du
-//    bloc `if (tabId === 'config') { initLoraTab(); }` (~ligne 635), ajouter:
-//
-//        if (tabId === 'benchmarking') {
-//            initBenchmarkingTab();
-//        }
-//
-// Même point de déclenchement que l'onglet LoRA: on hydrate à l'ouverture, pas
-// au chargement de la page — l'onglet est déjà dans le DOM mais en display:none,
-// et un canvas caché ne se dimensionne pas correctement (Chart.js le mesure à
-// 0x0). C'est pour ça que les charts sont construits ici et pas dans initCharts().
+// Ce module entier était absent du fichier — pas juste le hook dans
+// switchTab() (déjà réinséré plus haut). Réinstallé ici tel qu'il avait été
+// vérifié à l'origine: backend en lecture seule, invariant §10 P4 appliqué
+// côté serveur (benchmark_service.py), le frontend ne fait qu'afficher ce
+// que l'API renvoie.
 
 const BM_PALETTE = [
-    '#ED1C24',  // rouge Ooredoo — toujours le 1er run sélectionné
-    '#2563EB', '#059669', '#D97706', '#7C3AED',
+    '#ED1C24', '#2563EB', '#059669', '#D97706', '#7C3AED',
     '#DB2777', '#0891B2', '#65A30D', '#DC2626', '#4F46E5',
     '#0F766E', '#9333EA'
 ];
 
 const benchmarkState = {
     modelType: 'stt',
-    runs: [],                 // réponse de /api/benchmarking/runs/{type}
-    selected: [],             // run_ids, ordre = ordre de sélection (= couleur)
-    comparison: null,         // réponse de /api/benchmarking/compare/{type}
+    runs: [],
+    selected: [],
+    comparison: null,
     sort: { key: null, dir: 'asc' },
-    charts: [],               // instances Chart.js à détruire avant re-render
+    charts: [],
     loading: false
 };
 
@@ -1723,8 +1937,6 @@ function bmColor(runId) {
     const i = benchmarkState.selected.indexOf(runId);
     return BM_PALETTE[(i < 0 ? 0 : i) % BM_PALETTE.length];
 }
-
-// ---- Chargement ----------------------------------------------------------
 
 async function initBenchmarkingTab() {
     const select = document.getElementById('bm-pipeline-type');
@@ -1754,8 +1966,6 @@ async function loadBenchmarkRuns() {
         if (data.status !== 'success') throw new Error(data.message || 'Réponse inattendue');
 
         benchmarkState.runs = data.runs || [];
-        // Présélection: les 2 runs comparables les plus récents. Ouvrir l'onglet
-        // sur un tableau déjà rempli vaut mieux qu'un écran vide à configurer.
         if (benchmarkState.selected.length === 0) {
             benchmarkState.selected = benchmarkState.runs
                 .filter(r => r.eligible).slice(0, 2).map(r => r.run_id);
@@ -1771,8 +1981,6 @@ async function loadBenchmarkRuns() {
         benchmarkState.loading = false;
     }
 }
-
-// ---- Sélecteur de runs ---------------------------------------------------
 
 function renderBenchmarkRunList() {
     const list = document.getElementById('bm-run-list');
@@ -1804,8 +2012,8 @@ function renderBenchmarkRunList() {
             <i class="fas fa-inbox"></i>
             <h4>${benchmarkState.runs.length ? 'Aucun run ne correspond' : 'Aucun run entraîné'}</h4>
             <p>${benchmarkState.runs.length
-                ? 'Élargis le filtre ou passe l’affichage sur « Tous ».'
-                : 'Lance un entraînement dans l’onglet Active Training : le résultat apparaîtra ici.'}</p>
+                ? 'Élargis le filtre ou passe l\u2019affichage sur « Tous ».'
+                : 'Lance un entraînement dans l\u2019onglet Active Training : le résultat apparaîtra ici.'}</p>
             </div>`;
         return;
     }
@@ -1831,9 +2039,6 @@ function renderBenchmarkRunList() {
         const swatch = isSelected
             ? `<span class="bm-swatch" style="background:${bmColor(run.run_id)}"></span>` : '';
 
-        // L'invariant est appliqué côté serveur; ici on ne fait que refléter
-        // `eligible` — le checkbox d'un run rejeté est désactivé, pas caché,
-        // et son motif reste lisible (§10 P4: "surface the rejection").
         return `
         <div class="${classes}" onclick="${run.eligible ? `toggleBenchmarkRun('${bmEsc(run.run_id)}')` : ''}">
             <input type="checkbox" ${isSelected ? 'checked' : ''} ${run.eligible ? '' : 'disabled'}
@@ -1862,13 +2067,11 @@ function toggleBenchmarkRun(runId) {
             alert('12 runs maximum : au-delà, les courbes superposées deviennent illisibles.');
             return;
         }
-        benchmarkState.selected.push(runId);   // l'ordre fixe la couleur
+        benchmarkState.selected.push(runId);
     }
     renderBenchmarkRunList();
     refreshBenchmarkComparison();
 }
-
-// ---- Comparaison ---------------------------------------------------------
 
 async function refreshBenchmarkComparison() {
     const empty = document.getElementById('bm-empty-state');
@@ -1947,8 +2150,6 @@ function renderBenchmarkKpis(data) {
     cards.push(kpi('Runs comparés', data.compared,
         data.rejected.length ? `${data.rejected.length} écarté(s)` : 'aucun rejet'));
 
-    // Métrique principale de la modalité — le backend dit laquelle, le
-    // frontend ne décide pas que "WER" est le bon indicateur pour STT.
     if (primary.key) {
         const winnerId = data.best[primary.key];
         const winnerRow = data.rows.find(r => r.run_id === winnerId);
@@ -1977,16 +2178,12 @@ function renderBenchmarkKpis(data) {
     host.innerHTML = cards.join('');
 }
 
-// ---- Tableau -------------------------------------------------------------
-
 function bmFormat(value, col) {
     if (value === null || value === undefined || value === '') return '—';
     if (typeof value === 'boolean') return value ? 'oui' : 'non';
     if (typeof value !== 'number') return bmEsc(value);
 
     const decimals = col?.decimals ?? 3;
-    // Un LR de 1e-4 affiché en décimal donne "0.0001000" — illisible dans une
-    // colonne. Notation scientifique dès que la valeur est très petite.
     if (value !== 0 && Math.abs(value) < 0.001) return value.toExponential(1);
     if (Math.abs(value) >= 1e6) return value.toExponential(2);
     return value.toFixed(decimals);
@@ -2016,7 +2213,6 @@ function renderBenchmarkTable(data) {
             ? `<span class="bm-chip bm-chip-warn" title="${bmEsc(row.warning_labels.join(' · '))}">!</span>` : '';
         const cells = data.columns.map(col => {
             const value = row.values[col.key];
-            // Cellule gagnante: data.best vient du backend.
             const isWin = data.best[col.key] === row.run_id && data.rows.length > 1;
             const empty = (value === null || value === undefined);
             return `<td class="${isWin ? 'bm-win' : ''} ${empty ? 'bm-cell-empty' : ''}">${bmFormat(value, col)}</td>`;
@@ -2042,8 +2238,6 @@ function bmSortedRows(data) {
     return rows.sort((a, b) => {
         const va = key === 'run_id' ? a.run_id : a.values[key];
         const vb = key === 'run_id' ? b.run_id : b.values[key];
-        // Les valeurs manquantes vont toujours en bas, quel que soit le sens du
-        // tri: un "—" en tête de classement se lirait comme un résultat.
         if (va == null && vb == null) return 0;
         if (va == null) return 1;
         if (vb == null) return -1;
@@ -2058,8 +2252,6 @@ function sortBenchmarkTable(key) {
     s.key = key;
     if (benchmarkState.comparison) renderBenchmarkTable(benchmarkState.comparison);
 }
-
-// ---- Graphiques ----------------------------------------------------------
 
 function bmDestroyCharts() {
     benchmarkState.charts.forEach(c => { try { c.destroy(); } catch (e) { /* déjà détruit */ } });
@@ -2079,7 +2271,7 @@ function renderBenchmarkCharts(data) {
             <i class="fas fa-chart-line"></i>
             <h4>Aucune courbe à afficher</h4>
             <p>${anyRow
-                ? 'Ces runs sont antérieurs à Phase 4 : leur historique par step n’a jamais été écrit sur disque. Les prochains runs en auront un.'
+                ? 'Ces runs sont antérieurs à Phase 4 : leur historique par step n\u2019a jamais été écrit sur disque. Les prochains runs en auront un.'
                 : 'Sélectionne des runs comparables pour afficher leurs courbes.'}</p>
         </div></div>`;
         return;
@@ -2097,11 +2289,11 @@ function renderBenchmarkCharts(data) {
 
         const datasets = (data.series[spec.key] || []).map(entry => ({
             label: entry.label,
-            data: entry.points,             // [{x: step, y: valeur}]
+            data: entry.points,
             borderColor: bmColor(entry.run_id),
             backgroundColor: bmColor(entry.run_id),
             borderWidth: 2,
-            pointRadius: 2,                 // même leçon qu'en Phase 3: à 0, un run court est invisible
+            pointRadius: 2,
             pointHoverRadius: 5,
             tension: 0.25,
             spanGaps: true
@@ -2113,20 +2305,15 @@ function renderBenchmarkCharts(data) {
             options: {
                 responsive: true,
                 maintainAspectRatio: true,
-                aspectRatio: 1.8,           // borne la hauteur sans toucher au CSS (bug B Phase 3)
+                aspectRatio: 1.8,
                 interaction: { mode: 'nearest', intersect: false },
                 plugins: {
                     legend: { position: 'bottom', labels: { boxWidth: 12, font: { size: 10 } } },
                     tooltip: { callbacks: { title: items => `step ${items[0].parsed.x}` } }
                 },
                 scales: {
-                    // x LINÉAIRE et pas catégoriel: deux runs de 52 et 6 steps
-                    // n'ont pas les mêmes abscisses. En mode catégoriel, Chart.js
-                    // les alignerait par index et le run court paraîtrait aussi
-                    // long que l'autre.
                     x: { type: 'linear', title: { display: true, text: 'step' },
                          grid: { display: false }, ticks: { precision: 0 } },
-                    // y auto-scale, jamais de min/max figé (bug B Phase 3).
                     y: { title: { display: true, text: spec.y_label }, grid: { color: '#E2E8F0' } }
                 }
             }
@@ -2135,13 +2322,8 @@ function renderBenchmarkCharts(data) {
     });
 }
 
-// ---- Export --------------------------------------------------------------
-
 function exportBenchmarkCsv() {
     if (!benchmarkState.selected.length) return;
-    // Navigation directe: le backend renvoie un Content-Disposition: attachment,
-    // le navigateur télécharge sans quitter la page. Pas besoin de Blob côté JS,
-    // et le CSV reste généré au même endroit que les métriques.
     const url = `/api/benchmarking/export/${benchmarkState.modelType}`
               + `?run_ids=${encodeURIComponent(benchmarkState.selected.join(','))}`;
     window.location.href = url;

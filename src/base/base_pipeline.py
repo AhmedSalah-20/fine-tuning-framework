@@ -1,12 +1,14 @@
 # src/base/base_pipeline.py
 from abc import ABC, abstractmethod
 
+
 class BasePipeline(ABC):
     """Classe abstraite pour tous les pipelines"""
     
     def __init__(self, config):
         self.config = config
         self.name = self.__class__.__name__
+        self.dropped_empty_columns = None
         print(f"✅ {self.name} initialized")
     
     @abstractmethod

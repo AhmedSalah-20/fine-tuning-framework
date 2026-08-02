@@ -3,7 +3,7 @@ import hashlib
 import yaml
 from src.base.base_pipeline import BasePipeline
 from src.base.data_sources import load_by_source
-from src.base.text_utils import fix_encoding
+from src.base.text_utils import fix_encoding, find_empty_columns
 
 class LLMPipeline(BasePipeline):
     """
@@ -170,6 +170,20 @@ class LLMPipeline(BasePipeline):
         print("🧼 Silver layer: Cleaning Text & Filtering empty/low-quality prompts...")
 
         cfg = self.dataset_config
+
+        if cfg.get("drop_empty_columns", False):
+            if self.dropped_empty_columns is None:
+                protected = {self.col_prompt}
+                if hasattr(self, "col_response"):
+                    protected.add(self.col_response)
+                self.dropped_empty_columns = find_empty_columns(dataset, protected_columns=protected)
+                if self.dropped_empty_columns:
+                    print(f"🗑️ Dropping empty column(s): {self.dropped_empty_columns}")
+            if self.dropped_empty_columns:
+                to_drop = [c for c in self.dropped_empty_columns if c in dataset.column_names]
+                if to_drop:
+                    dataset = dataset.remove_columns(to_drop)
+                    
         min_words = int(cfg.get("min_response_words", 2))
         max_words_no_punct = int(cfg.get("max_words_without_punctuation", 150))
         min_unique_ratio = float(cfg.get("min_unique_word_ratio", 0.3))

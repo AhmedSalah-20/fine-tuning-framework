@@ -112,9 +112,40 @@
         </div>
     </div>
 
+    <div class="card config-card" id="grid-search-card">
+        <h3><i class="fas fa-table-cells red-text"></i> Grid Search <span style="font-weight:400; color:#94a3b8; font-size:13px;">(Phase 2.1)</span></h3>
+        <p>Optional. Give an axis a comma-separated list of values to sweep it — leave an axis blank to hold it at the single value set above. The backend expands the Cartesian product and runs combinations <strong>sequentially, one at a time</strong>, through the same single-active-runner path as a normal launch — the GTX 1050 only fits one model in VRAM regardless.</p>
+
+        <div class="toggle-row">
+            <div>
+                <strong>Enable Grid Search</strong>
+                <p>Swaps the launch button below for a queued sweep instead of one run</p>
+            </div>
+            <label class="switch"><input type="checkbox" id="grid-search-enabled" onchange="onGridSearchToggle()"><span class="slider round"></span></label>
+        </div>
+
+        <div id="grid-search-fields" style="display:grid; grid-template-columns: repeat(2, 1fr); gap: 14px 20px; margin-top: 8px; opacity: 0.5;">
+            <div>
+                <label style="font-size:12px; font-weight:600; color:#64748b; display:block; margin-bottom:4px;">Rank (r) values</label>
+                <input type="text" id="grid-values-lora_r" placeholder="e.g. 8, 16, 32 — blank uses Rank above"
+                       style="width:100%; box-sizing:border-box; padding:8px; border:1px solid #cbd5e1; border-radius:4px; font-size:13px;"
+                       oninput="updateGridSearchSummary()" disabled>
+            </div>
+            <div>
+                <label style="font-size:12px; font-weight:600; color:#64748b; display:block; margin-bottom:4px;">Learning Rate values</label>
+                <input type="text" id="grid-values-learning_rate" placeholder="e.g. 0.0001, 0.00005 — blank uses value above"
+                       style="width:100%; box-sizing:border-box; padding:8px; border:1px solid #cbd5e1; border-radius:4px; font-size:13px;"
+                       oninput="updateGridSearchSummary()" disabled>
+            </div>
+        </div>
+
+        <p id="grid-search-summary" style="margin-top:10px; font-size:13px; color:#334155;"></p>
+    </div>
+
     <div class="launch-bar">
         <span class="config-summary" id="lora-config-summary">Config: <strong>loading...</strong></span>
-        <button class="btn-primary launch-btn" onclick="launchTraining(event)"><i class="fas fa-rocket"></i> Launch Training Engine</button>
+        <button class="btn-primary launch-btn" id="single-launch-btn" onclick="launchTraining(event)"><i class="fas fa-rocket"></i> Launch Training Engine</button>
+        <button class="btn-primary launch-btn" id="grid-search-launch-btn" style="display:none; background:#7c3aed;" onclick="launchGridSearch(event)"><i class="fas fa-table-cells"></i> Launch Grid Search</button>
     </div>
     <p id="lora-status-text" style="margin-top:8px; font-size:13px;"></p>
 </section>

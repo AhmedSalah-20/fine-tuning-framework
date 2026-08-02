@@ -5,7 +5,7 @@ dataset:
   
   train_split: "train"
   test_split: "test"
-  
+  drop_empty_columns: false
   # L'pipeline jdid fih "val_size" yefhemha bel b'nombre d'exemples (ex: 300) 
   # wela b'pourcentage (ex: 0.1). 300 dima ashel w akther stabilité.
   val_size: 300

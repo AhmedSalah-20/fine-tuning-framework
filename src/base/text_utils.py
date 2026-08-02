@@ -52,3 +52,56 @@ def normalize_whitespace(text: str) -> str:
     text = _WHITESPACE_RE.sub(' ', text)
     text = _SPACE_BEFORE_PUNCT_RE.sub(r'\1', text)
     return text.strip()
+def _is_empty_value(value) -> bool:
+    """Un seul point de vérité pour "vide": None, chaîne vide/whitespace-only,
+    ou séquence/mapping vide. Un dict audio réel ({"array":..., "sampling_rate":...})
+    a toujours >=2 clés, donc n'est JAMAIS considéré vide ici — cette fonction
+    n'a pas besoin de connaître la forme des colonnes audio pour être correcte."""
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return value.strip() == ""
+    if isinstance(value, (list, tuple, dict, set)):
+        return len(value) == 0
+    return False
+
+
+def find_empty_columns(dataset, protected_columns=()):
+    """
+    Renvoie la liste des colonnes de `dataset` où CHAQUE valeur est vide
+    (voir _is_empty_value). Deux garde-fous délibérés:
+
+    1. `protected_columns` ne sont JAMAIS retournées, même si elles sont
+       vides. Sert à protéger les colonnes ESSENTIELLES du pipeline appelant
+       (texte/audio) — si une colonne essentielle est réellement vide partout,
+       c'est un problème de données qui doit échouer bruyamment via le
+       filtrage ligne-par-ligne déjà en place (ex: le compteur "empty"/
+       "empty_text" existant), pas une colonne qui disparaît en silence et
+       fait planter gold() plus loin avec un KeyError confus.
+    2. Datasets streaming (IterableDataset — pas de longueur connue, pas de
+       .column_names garanti) sont ignorés: retourne [] plutôt que de
+       consommer tout le stream pour répondre à une question de taille O(n).
+
+    Ne charge JAMAIS une colonne audio en mémoire si elle est dans
+    `protected_columns` — c'est aussi une protection mémoire, pas seulement
+    une protection de schéma: sur le corpus STT complet (Kaggle, §2), tirer
+    une colonne audio entière en liste Python serait des gigaoctets de
+    tableaux numpy, pour une question dont la réponse est de toute façon
+    "non, jamais vide en pratique".
+    """
+    if not hasattr(dataset, "column_names"):
+        return []
+
+    empty_cols = []
+    for col in dataset.column_names:
+        if col in protected_columns:
+            continue
+        try:
+            values = dataset[col]
+        except Exception:
+            continue  # colonne illisible/type exotique — pas notre rôle de deviner
+        if len(values) == 0:
+            continue  # dataset vide — rien à décider ici
+        if all(_is_empty_value(v) for v in values):
+            empty_cols.append(col)
+    return empty_cols

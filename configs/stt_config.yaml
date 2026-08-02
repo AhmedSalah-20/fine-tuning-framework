@@ -9,6 +9,7 @@ dataset:
   # Duration filtering
   min_duration: 1.0
   max_duration: 10.0
+  drop_empty_columns: false
 
   # JDID: audio_base_dir (Point 1) — ken testa3mel source local (jsonl/csv/parquet)
   # w l'audio column feha ken sma el fichier ("0001.wav") mahich chemin kmel,

@@ -3,7 +3,7 @@ import yaml
 from datasets import Audio
 from src.base.base_pipeline import BasePipeline
 from src.base.data_sources import load_by_source, resolve_audio_column
-from src.base.text_utils import fix_encoding, normalize_whitespace
+from src.base.text_utils import fix_encoding, normalize_whitespace, find_empty_columns
 import numpy as np
 
 class TTSPipeline(BasePipeline):
@@ -198,6 +198,18 @@ class TTSPipeline(BasePipeline):
         """
         print("🧼 Silver layer: Cleaning text, filtering empty/corrupted/duplicate rows...")
 
+        if self.dataset_config.get("drop_empty_columns", False):
+            if self.dropped_empty_columns is None:
+                self.dropped_empty_columns = find_empty_columns(
+                    dataset, protected_columns={self.col_audio, self.col_text}
+                )
+                if self.dropped_empty_columns:
+                    print(f"🗑️ Dropping empty column(s): {self.dropped_empty_columns}")
+            if self.dropped_empty_columns:
+                to_drop = [c for c in self.dropped_empty_columns if c in dataset.column_names]
+                if to_drop:
+                    dataset = dataset.remove_columns(to_drop)
+         
         clean_text_enabled = self.dataset_config.get("clean_text", True)
         fix_enc_enabled = self.dataset_config.get("fix_encoding", True)
         deduplicate = self.dataset_config.get("deduplicate", True)
