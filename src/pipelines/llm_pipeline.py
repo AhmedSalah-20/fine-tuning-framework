@@ -149,9 +149,46 @@ class LLMPipeline(BasePipeline):
         """
         JDID: extracted mel run() (kant inline) bech LLMPipeline ykoun consistent
         m3a l'interface load/split/silver/gold (kifma STTPipeline.split()).
+
+        JDID (Phase 4.5 / OI-2, 2026-08-03): val_size tawa clamped 3la 3adad les
+        lignes el mawjoudin fi3lan. Qbal kanet tetba3ath direct l
+        train_test_split(test_size=...) bla ay verification:
+            max_samples=200 -> load_by_source() ya3mel auto-split 10% -> 180 lignes
+            train -> train_test_split(test_size=300) 3la 180 ligne -> ValueError.
+        W collectAdvancedConfig() DIMA yeb3ath val_size (default 300 fel
+        PIPELINE_SCHEMA), donc el crash kan garanti mahouch conditionnel 3la kol
+        smoke test local (§12.1 y'recommandi max_samples sghir).
+
+        Zid: el commentaire fi llm_config.yaml kan y'wa3ed b'support "nombre (300)
+        wela pourcentage (0.1)". El float kan yekhdem bel sodfa (HF yforwardih),
+        el int ma3andouch ay garde-fou. Tawa el zouz mdaman explicitement — nafs
+        el famille mtaa bugs "config yqoul 7aja, code ya3mel okhra" (§6.1).
         """
         val_size = self.dataset_config.get("val_size", 300)
-        splits = dataset["train"].train_test_split(test_size=val_size, seed=42)
+        n_train = len(dataset["train"])
+
+        # Fail loud (§9): ma najmouch na9smou dataset b'ligne wa7da.
+        if n_train < 2:
+            raise ValueError(
+                f"Cannot split a dataset with {n_train} row(s) — need at least 2 "
+                f"(1 train + 1 val). Check max_samples and your Silver filters."
+            )
+
+        # Pourcentage (0.0 < x < 1.0) wela nombre absolu — el zouz mdaman tawa.
+        if isinstance(val_size, float) and 0.0 < val_size < 1.0:
+            n_val = max(1, int(n_train * val_size))
+        else:
+            n_val = int(val_size)
+
+        # Clamp: yelzem yeb9a 3al a9al ligne wa7da fi train w wa7da fi val.
+        if n_val >= n_train:
+            n_val = max(1, int(n_train * 0.1))
+            print(
+                f"⚠️ val_size={val_size} >= {n_train} rows available "
+                f"(max_samples active?) — falling back to 10% ({n_val} row(s))"
+            )
+
+        splits = dataset["train"].train_test_split(test_size=n_val, seed=42)
         return {"train": splits["train"], "val": splits["test"], "test": dataset.get("test")}
 
     def silver(self, dataset):

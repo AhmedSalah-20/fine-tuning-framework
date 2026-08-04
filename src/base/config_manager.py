@@ -123,7 +123,7 @@ LORA_TASK_TYPE: dict[str, Optional[str]] = {
 # ---------------------------------------------------------------------------
 ENVIRONMENT_PROFILES: dict[str, dict[str, dict[str, Any]]] = {
     "llm": {
-        "local": {"model_id": "TinyLlama/TinyLlama-1.1B-Chat-v1.0", "per_device_train_batch_size": 1,
+        "local": {"model_id": "Qwen/Qwen2.5-0.5B-Instruct", "per_device_train_batch_size": 1,
                    "gradient_accumulation_steps": 4, "max_samples": 200, "use_4bit": True},
         "kaggle": {"model_id": "Qwen/Qwen2-7B-Instruct", "per_device_train_batch_size": 2,
                    "gradient_accumulation_steps": 8, "max_samples": None, "use_4bit": True},

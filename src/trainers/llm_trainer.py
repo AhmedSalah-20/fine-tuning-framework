@@ -104,7 +104,7 @@ class LLMTrainer(BaseTrainer):
             # bf16 is usually the safer choice on Ampere+ (RTX 3000-series or
             # newer) if your GPU supports it — flip fp16: false / bf16: true
             # in the yaml if so.
-            fp16=bool(train_cfg.get("fp16", False)),
+            fp16=bool(train_cfg.get("fp16", True)),
             bf16=bool(train_cfg.get("bf16", False)),
             # FIXED 2026-07-28 — était `eval_strategy="steps"`, en dur, ET sous
             # un nom différent de stt_trainer.py. `eval_strategy` n'existe
@@ -130,7 +130,7 @@ class LLMTrainer(BaseTrainer):
             metric_for_best_model=train_cfg.get("metric_for_best_model", "eval_loss"),
             greater_is_better=bool(train_cfg.get("greater_is_better", False)),
             report_to="none",
-            remove_unused_columns=False,
+            remove_unused_columns=True,
             dataloader_pin_memory=True,
             max_grad_norm=1.0,
             # CHANGED: was hardcoded True unconditionally — now the actual

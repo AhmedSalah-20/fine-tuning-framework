@@ -1,0 +1,83 @@
+# ============================================================================
+# Ooredoo AI Framework — Python dependencies
+# Last verified working: 2026-08-03 (Phase 4.5, LLM local validation)
+# Python 3.11.9 / Windows / NVIDIA GTX 1050 (Pascal, cc 6.1) / CUDA 12.1
+#
+# ⚠️ ALWAYS activate the venv before installing:  .\venv\Scripts\Activate.ps1
+#    Your prompt must show (venv). Installing without it goes to the system
+#    Python and silently does nothing for this project — cost a 2.4 GB
+#    download on 2026-08-03 before it was noticed.
+#
+# ⚠️ ALWAYS stop uvicorn (Ctrl+C) before installing. A running server holds
+#    DLLs open; pip then fails mid-uninstall and leaves a half-broken venv.
+# ============================================================================
+
+# --- Web layer -------------------------------------------------------------
+fastapi==0.104.1
+uvicorn==0.24.0
+python-multipart==0.0.6
+
+# --- PyTorch / CUDA — NOT INSTALLED FROM THIS FILE -------------------------
+# ⚠️ torch / torchvision / torchaudio are DELIBERATELY NOT PINNED HERE.
+#
+# The CUDA (GPU) builds come from PyTorch's OWN index, not PyPI. This file
+# previously pinned torch==2.13.0 / torchvision==0.28.0 / torchaudio==2.11.0,
+# which were never what was actually installed. Running
+# `pip install -r requirements.txt` therefore tried to REPLACE the working
+# GPU build (2.5.1+cu121) with a CPU-only PyPI build. It half-succeeded before
+# an OSError stopped it, leaving the venv on torch 2.12.1+cpu with CUDA
+# unavailable and torchaudio broken. Full manual repair was required.
+#
+# INSTALL THE GPU STACK SEPARATELY, with its own index URL:
+#
+#   pip install torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 \
+#       --index-url https://download.pytorch.org/whl/cu121
+#
+# CUDA 12.1 specifically — NOT 13.x, which drops Pascal (GTX 1050) support.
+# Verify after installing:
+#   python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+#   -> must print: 2.5.1+cu121 True
+
+# --- HuggingFace stack -----------------------------------------------------
+# ⚠️ PINNED AS A MATCHED SET — do not bump one without the others.
+# Found the hard way on 2026-08-03: the venv still held the Nov-2023 install
+# (transformers 4.35.2, trl 0.7.4) even though this file already said 4.44.2 /
+# 0.9.6 — nobody had ever run `pip install -r requirements.txt`. The first
+# Qwen2.5 load produced three cascading crashes, one per stale package:
+#   KeyError: 'qwen2'                     -> transformers < 4.37 (no Qwen2)
+#   ImportError: top_k_top_p_filtering    -> trl too old for transformers 4.44
+#   ImportError: is_mlu_available         -> accelerate too old for 4.44
+# accelerate and peft were ALSO wrong in this file (0.24.0 / 0.7.0).
+# All four below verified together via pip show after a single install.
+#
+# Upgrade notes for later:
+#   - Qwen3 needs transformers >= 4.51 (not yet attempted).
+#   - trl >= 0.11 moves dataset_text_field into SFTConfig; llm_trainer.py
+#     passes it directly, so that upgrade needs a code change too.
+transformers==4.44.2
+accelerate==0.32.1
+peft==0.12.0
+trl==0.9.6
+rich==13.7.1
+datasets==2.14.5
+bitsandbytes==0.50.0
+
+# --- Data / numerics -------------------------------------------------------
+numpy==1.26.4
+pandas==2.2.2
+pyarrow==14.0.2
+PyYAML==6.0.1
+
+# --- Audio (STT / TTS pipelines) -------------------------------------------
+librosa==0.10.0
+soundfile==0.12.1
+
+# --- Text utilities --------------------------------------------------------
+ftfy==6.3.1
+
+# --- Metrics (WER / CER for STT benchmarking) ------------------------------
+evaluate==0.4.1
+jiwer==3.0.3
+
+# --- Build tooling ---------------------------------------------------------
+setuptools<82

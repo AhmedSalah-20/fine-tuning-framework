@@ -48,7 +48,7 @@ dataset:
   max_samples: null
 
 model:
-  model_id: "Qwen/Qwen2-7B-Instruct"     # Excellent choix (Rapide w fih context kbir)
+  model_id: "Qwen/Qwen2.5-7B-Instruct"     # Excellent choix (Rapide w fih context kbir)
   # model_id: "meta-llama/Meta-Llama-3-8B-Instruct" # Alternative
   
   task: "causal-lm"

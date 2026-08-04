@@ -26,7 +26,7 @@ const PIPELINE_SCHEMA = {
             { key: "fix_encoding", label: "Fix Encoding (ftfy)", type: "boolean", default: true, group: "Text Cleaning" },
 
             { key: "deduplicate", label: "Deduplicate (audio hash)", type: "boolean", default: true, group: "Filtering" },
-
+            { key: "drop_empty_columns", label: "Drop Empty Columns", type: "boolean", default: false, group: "Filtering" },
             { key: "streaming", label: "Streaming Mode", type: "boolean", default: false, group: "Audio Setup" },
             { key: "sampling_rate", label: "Sampling Rate (Hz)", type: "number", default: 16000, group: "Audio Setup" },
             { key: "audio_base_dir", label: "Audio Base Directory (local sources)", type: "text", default: "", group: "Audio Setup", fullWidth: true },
@@ -56,6 +56,7 @@ const PIPELINE_SCHEMA = {
             { key: "min_duration", label: "Min Duration (s)", type: "number", step: "0.1", default: 1.0, group: "Filtering" },
             { key: "max_duration", label: "Max Duration (s)", type: "number", step: "0.1", default: 20.0, group: "Filtering" },
             { key: "deduplicate", label: "Deduplicate (audio hash)", type: "boolean", default: true, group: "Filtering" },
+            { key: "drop_empty_columns", label: "Drop Empty Columns", type: "boolean", default: false, group: "Filtering" },
 
             { key: "clean_text", label: "Clean Text (whitespace, keeps punctuation)", type: "boolean", default: true, group: "Text Cleaning" },
             { key: "fix_encoding", label: "Fix Encoding (ftfy)", type: "boolean", default: true, group: "Text Cleaning" },
@@ -86,12 +87,13 @@ const PIPELINE_SCHEMA = {
             { key: "max_words_without_punctuation", label: "Max Words w/o Punctuation", type: "number", default: 150, group: "Quality Filtering" },
             { key: "min_unique_word_ratio", label: "Min Unique Word Ratio", type: "number", step: "0.05", default: 0.3, group: "Quality Filtering" },
             { key: "deduplicate", label: "Deduplicate (exact prompt+response)", type: "boolean", default: true, group: "Quality Filtering" },
+            { key: "drop_empty_columns", label: "Drop Empty Columns", type: "boolean", default: false, group: "Quality Filtering" },
         ],
         model: [
-            { key: "model_id", label: "Model ID", type: "text", default: "Qwen/Qwen2-7B-Instruct" },
+            { key: "model_id", label: "Model ID", type: "text", default: "Qwen/Qwen2.5-7B-Instruct" },
             { key: "task", label: "Task", type: "text", default: "causal-lm" },
             { key: "trust_remote_code", label: "Trust Remote Code", type: "boolean", default: true },
-            { key: "use_flash_attention_2", label: "Use Flash Attention 2", type: "boolean", default: true },
+            { key: "use_flash_attention_2", label: "Use Flash Attention 2", type: "boolean", default: false },
         ]
     }
 };
