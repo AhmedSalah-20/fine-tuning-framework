@@ -278,8 +278,46 @@ class TTSPipeline(BasePipeline):
         return result
 
     def gold(self, dataset):
-        """JDID: renamed mel process_gold()."""
-        print("🏆 Gold layer: Normalizing text for TTS...")
+        """
+        JDID: renamed mel process_gold().
+
+        JDID (§10 P5.0, pivot 2026-08-XX): tawa ta9ra "architecture" mel config
+        bech te3raf lil model hedhi el Gold data mou3edda — "chatterbox" wela
+        "speecht5". MMS metnaha kamla (licence CC BY-NC 4.0, §10 P5.1 —
+        historique conservé barka). ATTENTION: hetha ROUTING SKELETON BARKA —
+        l'extraction réelle de features (mel-spectrogram + speaker embeddings
+        pour SpeechT5, §5.7; format cible réel pour Chatterbox, pas encore
+        recherché en profondeur) MAHICH implémentée ici wa9tha. Les deux
+        branches font encore EXACTEMENT la même chose (juste normaliser le
+        texte — confirmé non-entraînable par inspection directe sur un vrai
+        run, §7.6). Bech tal9a l'implémentation réelle de kol architecture,
+        rouh l §10 P5.7 (SpeechT5) wela le nouveau chatterbox_trainer.py
+        (Plan A) — hedhom eli DEUX chantiers séparés, mahich wa7ed.
+        """
+        architecture = (
+            self.config.get("model", {}).get("architecture")
+            or "chatterbox"
+        )
+        print(f"🏆 Gold layer: Normalizing text for TTS (architecture={architecture})...")
+
+        if architecture == "speecht5":
+            # TODO (§10 P5.7): log-mel spectrogram target via SpeechT5Processor
+            # + speaker embeddings (x-vector) — voir §5.7 pour le détail exact.
+            # Encore pas construit — tawa nafs el comportement mel-taht.
+            pass
+        elif architecture == "chatterbox":
+            # TODO: real target format not yet researched to the same depth
+            # as SpeechT5's (§5.7). Zero-shot baseline test (standalone
+            # script, no Gold data needed at all) comes first — see
+            # chatterbox_trainer.py's header. Encore pas construit — tawa
+            # nafs el comportement mel-taht.
+            pass
+        else:
+            print(
+                f"⚠️ Unknown architecture={architecture!r} — falling back to "
+                f"text-only normalization (no architecture-specific target)."
+            )
+
         def normalize(example):
             text = str(example[self.col_text]).strip()
             return {"tts_normalized_text": text}
@@ -289,9 +327,30 @@ class TTSPipeline(BasePipeline):
         """
         JDID: extracted mel run() (kant inline) bech TTSPipeline ykoun consistent
         m3a l'interface load/split/silver/gold (kifma STTPipeline.split()).
+
+        JDID (OI-21, 2026-08-04): val_size tawa clamped — nafs el bug w nafs el
+        fix mtaa llm_pipeline.split() (OI-2, §10 P4.5). TunArTTS sghira (~3h,
+        single speaker) — val_size=300 (default el yaml) ya9dar ykoun akbar mel
+        3adad total mtaa lignes disponibles, w train_test_split(test_size=)
+        yat7ash ValueError direct. Nafs el garde-fou: int-or-percentage
+        explicite, w fallback l 10% ken val_size >= n_train.
         """
         val_size = self.dataset_config.get("val_size", 300)
-        splits = dataset["train"].train_test_split(test_size=val_size, seed=42)
+        n_train = len(dataset["train"])
+
+        if isinstance(val_size, float) and 0.0 < val_size < 1.0:
+            n_val = max(1, int(n_train * val_size))
+        else:
+            n_val = int(val_size)
+
+        if n_val >= n_train:
+            n_val = max(1, int(n_train * 0.1))
+            print(
+                f"⚠️ val_size={val_size} >= {n_train} rows available "
+                f"(max_samples active?) — falling back to 10% ({n_val} row(s))"
+            )
+
+        splits = dataset["train"].train_test_split(test_size=n_val, seed=42)
         return {"train": splits["train"], "val": splits["test"], "test": dataset.get("test")}
 
     def run(self):

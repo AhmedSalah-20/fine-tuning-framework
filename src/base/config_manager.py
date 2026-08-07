@@ -88,9 +88,14 @@ LORA_PRESETS: dict[str, dict[str, dict[str, Any]]] = {
         },
     },
     "tts": {
-        # TTSTrainer is still a placeholder (CLAUDE.md progress tracker) — kept
-        # here only so the API/UI shape is uniform across all 3 pipeline types.
-        # Not validated against any real TTS training run yet.
+        # UPDATED 2026-08-XX — ChatterboxTrainer is real now, not a
+        # placeholder (a Kaggle run trained successfully, loss 5.25→4.84
+        # over 4 steps). That run used r=16 with all four confirmed target
+        # modules (q/k/v/o_proj), not this narrower preset specifically —
+        # this "conservative" one (r=8, q/v only) is a real, legitimate,
+        # even-lighter LoRA scope, same shape as STT's own conservative
+        # preset, but hasn't itself been run yet. Missing k_proj/o_proj
+        # isn't a bug — just narrower than what was tested tonight.
         "conservative": {
             "label": "Conservative",
             "lora_r": 8,
@@ -109,6 +114,23 @@ LORA_PRESETS: dict[str, dict[str, dict[str, Any]]] = {
 # forward() is a plain passthrough — matches stt_trainer.py's
 # _lora_task_type(), which must stay in sync with this or validation and
 # training build two different LoraConfigs (§9).
+#
+# TTS: confirmed correct for Chatterbox (2026-08-XX) — ChatterboxTrainer.
+# _lora_task_type() also returns None (T3 isn't a standard PEFT task type
+# either, same situation Whisper was in), and a real Kaggle run trained
+# successfully with this value. Nothing to fix here today.
+#
+# ⚠️ NEW STRUCTURAL GAP, not urgent yet: this dict has ONE slot per
+# pipeline_type, but "tts" now covers two different architectures
+# (Chatterbox, and eventually SpeechT5 — model.architecture in
+# tts_config.yaml routes between them). Chatterbox needs None here.
+# SpeechT5 trains through a standard transformers.Seq2SeqTrainer (§5.7) —
+# plausible it needs a real task_type instead of None once it's built, and
+# there's nowhere for a second TTS value to live without the two
+# architectures silently overwriting each other's entry. Real fix: nest
+# this by architecture too, matching why model.architecture exists in the
+# first place. Not needed until SpeechT5Trainer is actually implemented —
+# flagging now so it isn't rediscovered the hard way later.
 LORA_TASK_TYPE: dict[str, Optional[str]] = {
     "llm": "CAUSAL_LM",
     "stt": None,
@@ -135,13 +157,24 @@ ENVIRONMENT_PROFILES: dict[str, dict[str, dict[str, Any]]] = {
                    "gradient_accumulation_steps": 8, "max_samples": None, "use_4bit": True},
     },
     "tts": {
-        # Same model both sides on purpose — mms-tts-ara is small enough that
-        # local/kaggle only really differ in batch size for now. Revisit once
-        # TTSTrainer is real (Phase 5) and you know its actual memory profile.
-        "local": {"model_id": "facebook/mms-tts-ara", "per_device_train_batch_size": 2,
-                  "gradient_accumulation_steps": 4, "max_samples": 200, "use_4bit": False},
-        "kaggle": {"model_id": "facebook/mms-tts-ara", "per_device_train_batch_size": 8,
-                   "gradient_accumulation_steps": 4, "max_samples": None, "use_4bit": False},
+        # FIXED 2026-08-XX — this profile still said facebook/mms-tts-ara
+        # (batch sizes 2/8) and was missed in the sweep that updated
+        # everywhere else during the MMS-removal pivot (§10 P5.1). Two real
+        # problems, not just staleness: MMS is the model that got DELETED
+        # from this project for a licence conflict, and batch sizes of 2/8
+        # directly contradict ChatterboxTrainer.train()'s hard requirement
+        # of exactly 1 (_prepare_batch() only handles batch_size=1, raises
+        # otherwise) — a real launch through /api/training/start/tts with
+        # environment=local or =kaggle and no explicit batch-size override
+        # would have crashed immediately on this. Both fixed to match the
+        # real, Kaggle-proven run (2026-08-XX, loss 5.25→4.84 over 4 steps).
+        # Same model both environments on purpose — Chatterbox Multilingual
+        # is small enough that local/kaggle mainly differ in how much of the
+        # dataset gets pulled (max_samples), not in model choice.
+        "local": {"model_id": "ResembleAI/chatterbox", "per_device_train_batch_size": 1,
+                  "gradient_accumulation_steps": 8, "max_samples": 200, "use_4bit": False},
+        "kaggle": {"model_id": "ResembleAI/chatterbox", "per_device_train_batch_size": 1,
+                   "gradient_accumulation_steps": 8, "max_samples": None, "use_4bit": False},
     },
 }
 

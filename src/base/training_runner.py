@@ -76,12 +76,26 @@ PERSISTED_EVENTS = {"log", "eval", "gpu", "params", "dataset", "start", "error"}
 # Résolution du trainer (import paresseux)
 # ---------------------------------------------------------------------------
 
-def resolve_trainer_class(model_type: str):
+def resolve_trainer_class(model_type: str, architecture: str = None):
     """
     Import lazy — mouhim: `tts_trainer.py` importe la lib Coqui-TTS (§3), qui
     n'est pas forcément installée. Si on importait les trois trainers en haut du
     fichier, un ImportError Coqui ferait tomber TOUTE l'app au démarrage.
     Donc on n'importe que ce dont on a besoin, au moment où on en a besoin.
+
+    JDID (§10 P5.0, 2026-08-04, pivot 2026-08-XX): pour mt == "tts" spécifiquement,
+    `architecture` route vers un trainer PAR FAMILLE de modèle ("chatterbox" |
+    "speecht5") au lieu d'un seul TTSTrainer générique — stratégie multi-
+    architecture, voir CLAUDE.md §10 P5.0. MMS retiré du routing (licence
+    CC BY-NC 4.0 — voir CLAUDE.md §10 P5.1, historique conservé). AUCUN
+    changement pour llm/stt: `architecture` est simplement ignoré pour ces
+    deux-là, donc rien de ce qui marchait avant ne peut casser.
+
+    Si `architecture` est absent/inconnu pour tts, on retombe EXACTEMENT sur
+    l'ancien comportement: le placeholder générique `TTSTrainer`, toujours
+    fail-loud (§9). C'est délibéré — tant que la config n'envoie pas encore
+    `model.architecture` (script.js pas encore mis à jour), aucun run TTS
+    existant ne change de comportement.
     """
     mt = (model_type or "").lower().strip()
     if mt == "llm":
@@ -91,6 +105,15 @@ def resolve_trainer_class(model_type: str):
         from src.trainers.stt_trainer import STTTrainer
         return STTTrainer
     if mt == "tts":
+        arch = (architecture or "").lower().strip()
+        if arch == "speecht5":
+            from src.trainers.speecht5_trainer import SpeechT5Trainer
+            return SpeechT5Trainer
+        if arch == "chatterbox":
+            from src.trainers.chatterbox_trainer import ChatterboxTrainer
+            return ChatterboxTrainer
+        # Pas d'architecture spécifiée, ou valeur inconnue -> comportement
+        # IDENTIQUE à avant: le placeholder générique fail-loud.
         from src.trainers.tts_trainer import TTSTrainer
         return TTSTrainer
     raise ValueError(f"model_type inconnu: {model_type!r} (attendu: llm | stt | tts)")
@@ -474,7 +497,10 @@ class TrainingRunner:
             except Exception:  # noqa: BLE001
                 pass
 
-            cls = self._trainer_cls or resolve_trainer_class(self.model_type)
+            cls = self._trainer_cls or resolve_trainer_class(
+                self.model_type,
+                architecture=self.config.get("model", {}).get("architecture"),
+            )
             self.trainer = cls(self.config)
 
             self._set_status(STATUS_LOADING)
