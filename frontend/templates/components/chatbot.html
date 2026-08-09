@@ -3,10 +3,14 @@
         <!-- Left sidebar for controls -->
         <div class="play-sidebar">
             <h4>ACTIVE MODEL</h4>
-            <select class="play-select">
-                <option>Ooredoo-Omni-LoRA-v1</option>
-            </select>
-            <div class="status-pill"><span class="dot green"></span> Model loaded · VRAM 9.2 GB</div>
+            <!-- CHANGED (2026-08-08): was a <select> with one hardcoded
+                 option and a single fake status pill, unchanged since the
+                 very first mockup. Replaced with a real container —
+                 loadActiveModelPanel() in script.js fills this with actual
+                 STT/LLM/TTS deployment status from /api/deploy/status. -->
+            <div id="active-model-panel">
+                <div class="status-pill"><span class="dot"></span> Loading...</div>
+            </div>
 
             <h4 class="mt-4">GENERATION CONFIG</h4>
             <div class="slider-group">

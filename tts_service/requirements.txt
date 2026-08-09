@@ -1,0 +1,34 @@
+# tts_service/requirements.txt
+#
+# For venv-chatterbox SPECIFICALLY — not the main project venv, not the
+# root requirements.txt. This is a genuinely separate deployable unit now
+# (§5.6, 2026-08-07) — matches the microservice pattern of each service
+# owning its own dependency list, same reasoning as running it as its own
+# FastAPI app instead of importing it into the main one.
+#
+# torch>=2.6.0 is chatterbox-tts's own real requirement — not re-pinned to
+# an exact version here, to avoid conflicting with whatever exact patch
+# version is already proven working in venv-chatterbox (the real,
+# confirmed-via-Kaggle-bug-log version is torch==2.6.0 — see CLAUDE.md
+# §10 P5.0's bug #1 for exactly why that specific version, not a newer
+# one, matters).
+#
+# ⚠️ CHANGED (2026-08-07): fastapi/uvicorn were originally pinned to match
+# the main project's exact versions, purely out of habit — nothing
+# actually requires these two separate environments to match. That pin
+# was a REAL blocker: chatterbox-tts pulls in gradio==6.8.0 (its own
+# bundled demo UI), which requires fastapi>=0.115.2 — a direct conflict
+# with fastapi==0.104.1, confirmed via a real ResolutionImpossible error.
+# Left unpinned here so pip resolves whatever's actually compatible with
+# chatterbox-tts's real dependency tree, rather than fighting it again.
+# python-multipart removed entirely — this service takes a plain JSON
+# body (SynthesizeRequest), never a multipart file upload, so it was
+# never actually needed here (unlike the main app's STT endpoint, which
+# genuinely does need it for UploadFile).
+
+chatterbox-tts==0.1.7
+fastapi
+uvicorn
+soundfile==0.12.1
+peft>=0.12.0
+PyYAML==6.0.1

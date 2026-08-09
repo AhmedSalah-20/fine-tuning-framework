@@ -1,0 +1,52 @@
+# configs/inference_config.yaml
+#
+# Config for the LIVE Voice Chatbot inference layer (§5.6) — separate from
+# llm_config.yaml / stt_config.yaml / tts_config.yaml, which configure
+# TRAINING. This file configures which trained adapter each engine
+# actually LOADS for real, live use.
+#
+# THIS is the file to edit when your team fine-tunes their own model —
+# not app.py, not tts_service/app.py. Point the relevant adapter_path at
+# your new adapter's saved location and restart the relevant server(s).
+# No Python source changes needed for a new fine-tune to go live.
+
+stt:
+  # Path to a trained STT LoRA adapter (from src/trainers/stt_trainer.py's
+  # save_model()). null = run the untrained base model, loudly warned
+  # about in the server log every time.
+  # CONFIRMED (2026-08-08): found via a real disk search, picked as the
+  # newer of two same-day runs 5 minutes apart — the other one
+  # (stt_train_20260802_095426) is still on disk if this turns out wrong.
+  adapter_path: "C:\\Users\\ahmed\\Desktop\\ooredoo-ai-framework-main\\ooredoo-ai-framework\\\
+    outputs\\adapters\\stt\\stt_train_20260802_095938_a45f79"
+
+llm:
+  # Base model — override this for your own fine-tune's base model, not
+  # just the adapter. Small/local-safe by default; a Kaggle-scale model_id
+  # here will hit the same VRAM wall documented in CLAUDE.md §7.8.
+  model_id: "Qwen/Qwen2.5-0.5B-Instruct"
+  # CONFIRMED (2026-08-08): found via a real disk search — the highest
+  # (most-trained) of three checkpoints from one run (20/30/40).
+  adapter_path: "C:\\Users\\ahmed\\Desktop\\ooredoo-ai-framework-main\\ooredoo-ai-framework\\\
+    outputs\\adapters\\llm\\llm_train_20260804_045059_785cc1"
+  # Only needed if model_id above is large enough to require it locally —
+  # see §7.8 for why this matters and what "large enough" means on this
+  # hardware.
+  use_4bit: false
+
+tts:
+  # Path to a trained Chatterbox T3 LoRA adapter (from
+  # src/trainers/chatterbox_trainer.py's save_model()).
+  # CONFIRMED (2026-08-07): the real 3-epoch adapter from §7.7, downloaded
+  # from Kaggle's Output panel. This is Ahmed's own local path — anyone
+  # else running this framework needs to point this at THEIR own copy.
+  adapter_path: "C:\\Users\\ahmed\\Desktop\\chatterbox_adapter_run2_3epoch"
+  # A real local .wav clip for voice conditioning — Chatterbox clones
+  # voice AND speaking style from this file, so the choice genuinely
+  # matters (§7.8's real, tested finding, not a guess). CONFIRMED
+  # (2026-08-07) via a direct 3-way listening comparison against two
+  # other candidates — this one judged meaningfully more Tunisian-sounding.
+  # Same caveat as adapter_path above: this is Ahmed's own local cache
+  # path, not portable as-is to another machine.
+  reference_audio_path: "C:\\Users\\ahmed\\.cache\\huggingface\\hub\\datasets--Elyadata--TunArTTS\\\
+    snapshots\\0364a6209bb177f71311b90716c828af2509bdd5\\dataset\\wav\\21744.wav"

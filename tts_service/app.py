@@ -1,0 +1,166 @@
+# tts_service/app.py
+#
+# NEW (§5.6, 2026-08-07) — standalone TTS microservice, deliberately
+# separate from the main app, not a subprocess call into it.
+#
+# WHY THIS EXISTS AS ITS OWN SERVICE: chatterbox-tts needs torch>=2.6.0.
+# The main app's venv is pinned to torch==2.5.1 — the exact same conflict
+# that already forced venv-chatterbox to exist as a separate environment
+# for TRAINING (§10 P5.0's Kaggle bug log, item 1). That conflict doesn't
+# go away for inference. A subprocess-per-request into venv-chatterbox
+# would dodge the version conflict but reload the entire model from
+# scratch every single call — genuinely slow (the model alone took real,
+# measurable seconds to load during training, §7.7), and awkward to
+# containerize (two Python environments inside one process boundary).
+# This runs as its own small FastAPI service instead: loads the model ONCE
+# at startup, stays resident, the main app talks to it over plain HTTP —
+# the same pattern any other microservice uses, and the one that actually
+# maps cleanly onto separate Docker images later.
+#
+# RUN THIS WITH venv-chatterbox ACTIVATED, not the main venv:
+#   (venv-chatterbox) python tts_service/app.py
+# Needs tts_service/requirements.txt installed in venv-chatterbox first —
+# see that file, it's a short, separate list from the main project's.
+#
+# ⚠️ Real values (adapter path, reference audio path) live in
+# configs/inference_config.yaml, shared with the main app — NOT hardcoded
+# here anymore. This is a separate process/venv from the main app, so it
+# reads that same file independently rather than importing anything from
+# the main app's code.
+#
+# ⚠️ model.generate()'s call shape (language_id="ar") is carried over from
+# the original zero-shot baseline script's own usage (CLAUDE.md §10 P5.0),
+# not independently re-confirmed via inspection this session the way
+# prepare_conditionals()/text_to_tokens() were during training (§7.7). If
+# generation fails or the signature has changed, that's the first thing to
+# check, not a guess to keep iterating on blind.
+
+import io
+import os
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import yaml
+from fastapi import FastAPI
+from fastapi.responses import StreamingResponse, JSONResponse
+from pydantic import BaseModel
+
+
+def _load_inference_config():
+    """Anchored to this file's own location, not the working directory the
+    process happens to be started from — the exact class of bug that just
+    caused a real, confirmed 404 in the main app (an unanchored relative
+    path). tts_service/ and configs/ are siblings under the project root,
+    so parent.parent from this file's own resolved location reaches it
+    correctly regardless of CWD."""
+    config_path = Path(__file__).resolve().parent.parent / "configs" / "inference_config.yaml"
+    with open(config_path, encoding="utf-8") as f:
+        return yaml.safe_load(f)
+
+
+_inference_config = _load_inference_config()
+_tts_inference_cfg = _inference_config.get("tts", {})
+
+TTS_ADAPTER_PATH = _tts_inference_cfg.get("adapter_path")
+TTS_REFERENCE_AUDIO_PATH = _tts_inference_cfg.get("reference_audio_path")
+
+_model = None
+
+
+def _ensure_loaded():
+    """Loads once, on first call. Deliberately NOT lazy-per-request like
+    STTEngine/LLMEngine's ensure_loaded() pattern in spirit is — but here
+    it's called eagerly at startup (see lifespan() below), not on first
+    request, so the service is already fast by the time anything real
+    hits it, not just from the second request onward."""
+    global _model
+    if _model is not None:
+        return
+
+    from chatterbox.mtl_tts import ChatterboxMultilingualTTS
+
+    device = "cpu"  # confirmed constraint, not a guess: this doesn't fit
+                     # the local GPU even for pure inference (the original
+                     # zero-shot test's own finding, CLAUDE.md §10 P5.0).
+                     # Slower than GPU would be, but the only option that
+                     # actually works on this hardware.
+    print(f"Loading Chatterbox base model (device={device})...", flush=True)
+    model = ChatterboxMultilingualTTS.from_pretrained(device=device)
+
+    # "t3" confirmed as the real attribute name via direct inspection
+    # during training (§7.7) — not a guess here.
+    if TTS_ADAPTER_PATH and Path(TTS_ADAPTER_PATH).exists():
+        from peft import PeftModel
+        print(f"Loading trained TTS adapter from {TTS_ADAPTER_PATH}", flush=True)
+        model.t3 = PeftModel.from_pretrained(model.t3, TTS_ADAPTER_PATH)
+    else:
+        print(f"⚠️ TTS_ADAPTER_PATH={TTS_ADAPTER_PATH!r} missing or not found on "
+              f"disk — using the UNTRAINED base Chatterbox model, not the real "
+              f"3-epoch trained one from §7.7. Download it from Kaggle's Output "
+              f"panel and set the real local path.", flush=True)
+
+    if TTS_REFERENCE_AUDIO_PATH and Path(TTS_REFERENCE_AUDIO_PATH).exists():
+        print(f"Building voice conditioning from {TTS_REFERENCE_AUDIO_PATH}", flush=True)
+        model.prepare_conditionals(TTS_REFERENCE_AUDIO_PATH, exaggeration=0.5)
+    else:
+        print(f"⚠️ TTS_REFERENCE_AUDIO_PATH={TTS_REFERENCE_AUDIO_PATH!r} missing "
+              f"or not found — /synthesize will return a clear error until "
+              f"this is set to a real local audio clip.", flush=True)
+
+    _model = model
+    print("✅ TTS service ready", flush=True)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # CHANGED (2026-08-07): was @app.on_event("startup") — deprecated in
+    # current FastAPI in favor of this lifespan pattern. Switched
+    # proactively, not reactively: fastapi is now unpinned in
+    # requirements.txt (see that file's own header for why), so it'll
+    # likely resolve to a much newer version than before, and on_event
+    # risks being removed outright in a version we haven't tested against.
+    _ensure_loaded()  # startup
+    yield
+    # (no shutdown cleanup needed)
+
+
+app = FastAPI(title="Ooredoo TTS Service", lifespan=lifespan)
+
+
+class SynthesizeRequest(BaseModel):
+    text: str
+
+
+@app.post("/synthesize")
+async def synthesize(request: SynthesizeRequest):
+    _ensure_loaded()  # no-ops if startup already handled it; a real guard if not
+
+    if not TTS_REFERENCE_AUDIO_PATH or not Path(TTS_REFERENCE_AUDIO_PATH).exists():
+        return JSONResponse(status_code=500, content={
+            "status": "error",
+            "message": "TTS_REFERENCE_AUDIO_PATH isn't set to a real file — "
+                       "see this service's own startup warnings.",
+        })
+
+    try:
+        import soundfile as sf
+        wav = _model.generate(request.text, language_id="ar")
+        wav_np = wav.detach().cpu().numpy() if hasattr(wav, "detach") else wav
+
+        buf = io.BytesIO()
+        sf.write(buf, wav_np.squeeze(), _model.sr, format="WAV")
+        buf.seek(0)
+        return StreamingResponse(buf, media_type="audio/wav")
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok", "model_loaded": _model is not None}
+
+
+if __name__ == "__main__":
+    import uvicorn
+    port = int(os.environ.get("TTS_SERVICE_PORT", 8001))
+    uvicorn.run(app, host="0.0.0.0", port=port)

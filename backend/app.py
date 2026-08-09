@@ -1,5 +1,6 @@
 import sys
 import io
+import tempfile
 import base64
 import logging
 import asyncio
@@ -45,6 +46,10 @@ from src.base.grid_search_runner import (
     validate_cell_count,
 )
 from src.base import benchmark_service
+from src.base import deployment_service
+from src.inference.stt_engine import STTEngine
+from src.inference.llm_engine import LLMEngine
+from src.inference.tts_client import TTSClient
 
 # ==========================================
 # 1. LOGGING & APP INITIALIZATION
@@ -68,15 +73,24 @@ app.add_middleware(
 )
 
 # Static & Templates Static Setup
-app.mount("/static", StaticFiles(directory="frontend/static"), name="static")
-templates = Jinja2Templates(directory="frontend/templates")
+# 🚨 Anchored to BASE_DIR (defined right below, moved up from its original
+# spot for this reason) — same fix, same reasoning as DB_FILE already uses:
+# an unanchored relative path here depends entirely on the working
+# directory the server happens to be started from, which already caused a
+# real, confirmed 404 on the TTS route below once. Applied to both mounts
+# for consistency, not just the one that already broke.
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))  # backend/ itself
+PROJECT_ROOT = os.path.dirname(BASE_DIR)  # one level up — confirmed via a
+# real crash, not assumed: frontend/ is a SIBLING of backend/, not nested
+# inside it. BASE_DIR stays backend/ for DB_FILE below, which genuinely
+# does live there (confirmed by this server's own startup log every time).
+app.mount("/static", StaticFiles(directory=os.path.join(PROJECT_ROOT, "frontend", "static")), name="static")
+templates = Jinja2Templates(directory=os.path.join(PROJECT_ROOT, "frontend", "templates"))
 
 
 # ==========================================
 # 2. DATABASE (JSON FILE) & GLOBAL STATES
 # ==========================================
-# 🚨 1. نحددو البلاصة الصحيحة (Chemin absolu) باش الفيشيي يتسجل ديما بحذا الكود
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_FILE = os.path.join(BASE_DIR, "users_db.json")
 
 def load_db():
@@ -121,6 +135,52 @@ stt_config = load_config("configs/stt_config.yaml")
 tts_config = load_config("configs/tts_config.yaml")
 
 _CONFIG_MAP = {"llm": llm_config, "stt": stt_config, "tts": tts_config}
+
+# NEW (§5.6, 2026-08-XX): inference engines, separate from the training
+# machinery above — these load a model ONCE and stay resident for the
+# chatbot to reuse across requests (ensure_loaded() below handles the
+# "only actually load on first real use" part).
+#
+# CHANGED (2026-08-08): adapter paths and the LLM's model_id used to be
+# hardcoded Python constants here — real gap against this framework's own
+# purpose. When a team fine-tunes their own model, they need to edit a
+# config file, not this source file. All three now come from
+# configs/inference_config.yaml — THAT is the file to edit for a new
+# fine-tune, not this one.
+inference_config = load_config("configs/inference_config.yaml")
+
+stt_inference_cfg = inference_config.get("stt", {})
+STT_ADAPTER_PATH = stt_inference_cfg.get("adapter_path")
+stt_engine = STTEngine(stt_config, adapter_path=STT_ADAPTER_PATH)
+
+llm_inference_cfg = inference_config.get("llm", {})
+LLM_ADAPTER_PATH = llm_inference_cfg.get("adapter_path")
+
+# CONFIRMED (2026-08-XX): llm_config.yaml's real model_id is
+# Qwen/Qwen2.5-7B-Instruct — the Kaggle-scale training default, too big for
+# local inference (confirmed via a real "requires accelerate" crash trying
+# to 4-bit-load it here). inference_config.yaml's own llm.model_id is the
+# override, same principle ENVIRONMENT_PROFILES already applies for
+# training. ⚠️ Real consequence, still worth checking once a real adapter
+# path is set: if the actual trained adapter was fine-tuned against a
+# DIFFERENT base model than whatever model_id says here, it will NOT load —
+# check the adapter's own adapter_config.json -> base_model_name_or_path,
+# don't assume either way.
+llm_engine = LLMEngine(
+    llm_config,
+    model_id=llm_inference_cfg.get("model_id", "Qwen/Qwen2.5-0.5B-Instruct"),
+    use_4bit=bool(llm_inference_cfg.get("use_4bit", False)),
+    adapter_path=LLM_ADAPTER_PATH,
+)
+
+# NEW (§5.6, 2026-08-07): TTS goes through a separate microservice, not an
+# in-process engine like STT/LLM — see tts_client.py's own header for why
+# (real torch version conflict, same one that forced venv-chatterbox to
+# exist for training). Reads TTS_SERVICE_URL from the environment, defaults
+# to localhost for local dev. TTS's own adapter/reference-audio paths live
+# in tts_service/app.py, not here — that's a separate process, reading the
+# same configs/inference_config.yaml independently.
+tts_client = TTSClient()
 
 # FIXED (Phase 2): /api/training/status and /api/training/start/{model_type} below
 # both do `global training_state` and then read/write into it, but nothing in this
@@ -199,6 +259,31 @@ class UserEditModel(BaseModel):
 
 class UserDeleteModel(BaseModel):
     email: str
+
+
+# NEW (§5.6, 2026-08-XX): body for POST /api/llm/chat. temperature/top_p/
+# max_new_tokens default to exactly what chatbot.html's sliders already
+# display (0.70 / 0.90 / 256) — the sliders themselves aren't wired to send
+# live values yet, so these defaults are what actually gets used today.
+class ChatRequest(BaseModel):
+    message: str
+    temperature: float = 0.7
+    top_p: float = 0.9
+    max_new_tokens: int = 256
+
+
+# NEW (§5.6, 2026-08-07): body for POST /api/tts/synthesize. Replaces the
+# old bare `text: str` query-param signature the stub used — upgrading to
+# a real body model here for consistency with ChatRequest above, since
+# this route is being substantially rewritten anyway.
+class TTSRequest(BaseModel):
+    text: str
+
+
+# NEW (2026-08-08): body for POST /api/deploy/{model_type}.
+class DeployRequest(BaseModel):
+    run_id: str
+
 
 # ==========================================
 # 5. DEPENDENCIES & HELPER FUNCTIONS
@@ -723,12 +808,96 @@ async def get_config(model_type: str):
 
 @app.post("/api/stt/transcribe")
 async def transcribe_audio(file: UploadFile = File(...)):
-    return {"status": "success", "transcription": "أهلا وسهلا في منصة Ooredoo"}
+    """CHANGED (§5.6, 2026-08-XX): was a hardcoded stub returning the same
+    fixed fake transcription regardless of what was actually uploaded. Real
+    transcription now, via STTEngine.
+
+    CHANGED again, same session: originally read bytes with soundfile
+    directly — soundfile (libsndfile) reads WAV/FLAC/OGG-class formats, NOT
+    the WebM/Opus a browser's MediaRecorder actually produces by default.
+    Switched to writing a temp file and reading via librosa.load() instead
+    — confirmed working on real Windows output: the log shows soundfile
+    correctly failing and librosa's audioread fallback taking over cleanly.
+
+    CHANGED a third time, same session: tempfile.NamedTemporaryFile(...) as
+    a context manager keeps its file handle open for the whole `with`
+    block. On Windows specifically (not Linux/Mac), a file held open that
+    way is exclusively locked to this process — librosa trying to reopen
+    it BY PATH while still inside that `with` block raised a real
+    [Errno 13] Permission Denied on a real Windows run. Fix: write and
+    close the file first (delete=False, exit the `with` block), THEN read
+    it by path, THEN clean it up manually in `finally` — since delete=False
+    means it won't self-delete anymore.
+    """
+    tmp_path = None
+    try:
+        audio_bytes = await file.read()
+        suffix = Path(file.filename or "audio.webm").suffix or ".webm"
+
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+            tmp.write(audio_bytes)
+            tmp_path = tmp.name
+        # Handle is closed now (the `with` block above has exited) —
+        # safe to reopen by path on Windows from here on.
+
+        import librosa
+        array, sr = librosa.load(tmp_path, sr=None)
+        text = stt_engine.transcribe(array, sr)
+        return {"status": "success", "transcription": text}
+    except Exception as e:
+        logger.error(f"❌ STT transcribe error: {e}")
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass  # best-effort cleanup — not worth failing the request over
 
 
 @app.post("/api/tts/synthesize")
-async def synthesize_speech(text: str):
-    return {"status": "success", "audio_path": "/static/sample-audio.wav"}
+async def synthesize_speech(request: TTSRequest):
+    """CHANGED (§5.6, 2026-08-07): was a hardcoded stub returning a fixed
+    static file path regardless of input. Real synthesis now, proxied to
+    the standalone TTS microservice — see tts_client.py's own docstring
+    for why this is a separate service rather than in-process like STT/LLM.
+
+    CHANGED again (2026-08-08): output_dir was "static/generated_audio" —
+    a real, confirmed-wrong guess. The actual static mount, found by
+    directly checking (line 75 of this file), is
+    StaticFiles(directory="frontend/static") — a real 404 on a real test
+    confirmed the mismatch. Fixed to write where /static/ URLs actually
+    resolve to, not where it seemed reasonable to assume."""
+    try:
+        audio_bytes = tts_client.synthesize(request.text)
+        output_dir = Path(PROJECT_ROOT) / "frontend" / "static" / "generated_audio"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        output_path = output_dir / f"tts_{uuid.uuid4().hex}.wav"
+        output_path.write_bytes(audio_bytes)
+        return {"status": "success", "audio_path": f"/static/generated_audio/{output_path.name}"}
+    except Exception as e:
+        logger.error(f"❌ TTS synthesize error: {e}")
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+
+
+# NEW (§5.6, 2026-08-XX): unlike STT/TTS above, nothing existed here before
+# at all — not even a stub. See llm_engine.py's own docstring for how
+# confident to be in the prompt format this builds (high, not 100% —
+# llm_pipeline.py's gold() method is the real source of truth, not
+# available in this session).
+@app.post("/api/llm/chat")
+async def chat_with_llm(request: ChatRequest):
+    try:
+        reply = llm_engine.generate_reply(
+            request.message,
+            max_new_tokens=request.max_new_tokens,
+            temperature=request.temperature,
+            top_p=request.top_p,
+        )
+        return {"status": "success", "reply": reply}
+    except Exception as e:
+        logger.error(f"❌ LLM chat error: {e}")
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
 
 
 @app.get("/api/training/runs/{model_type}")
@@ -1321,6 +1490,41 @@ async def benchmarking_export_csv(model_type: str, run_ids: str = ""):
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="benchmark_{model_type}_{stamp}.csv"'},
     )
+
+
+# NEW (2026-08-08): the write-side counterpart to Benchmarking above — see
+# deployment_service.py's own header for why this lives in a separate
+# module rather than inside benchmark_service.py, which is deliberately
+# read-only.
+@app.get("/api/deploy/status")
+async def deploy_status():
+    """What's actually live right now for STT/LLM/TTS — powers the
+    chatbot's real Active Model display, replacing the static label it's
+    shown since the very first mockup."""
+    try:
+        return {"status": "success", "deployments": deployment_service.get_active_deployment()}
+    except Exception as e:  # noqa: BLE001
+        logger.error(f"❌ Deploy status error: {e}")
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+
+
+@app.post("/api/deploy/{model_type}")
+async def deploy_model(model_type: str, request: DeployRequest):
+    """One explicit deploy, one modality, one chosen run — not an automatic
+    background process. See deployment_service.py's own header for why
+    that's a deliberate choice, not a missing feature."""
+    if model_type not in benchmark_service.SUPPORTED_TYPES:
+        return _bad_model_type(model_type)
+
+    try:
+        result = deployment_service.deploy_run(model_type, request.run_id)
+    except (ValueError, FileNotFoundError) as e:
+        return JSONResponse(status_code=400, content={"status": "error", "message": str(e)})
+    except Exception as e:  # noqa: BLE001
+        logger.error(f"❌ Deploy error ({model_type}): {e}")
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+
+    return {"status": "success", **result}
 
 
 @app.get("/api/health")

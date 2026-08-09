@@ -861,6 +861,15 @@ function switchTab(tabId) {
         initBenchmarkingTab();
     }
 
+    // NEW (§5.6, 2026-08-XX): wire up the chatbot's buttons the first time
+    // this tab opens. Not fetching server data like config/benchmarking do —
+    // just attaching event listeners — but initChatbotTab() guards against
+    // double-binding, so it's safe to call every time this tab is opened,
+    // same as the two above.
+    if (tabId === 'chatbot') {
+        initChatbotTab();
+    }
+
     // 4. Highlight clicked button (kenu mawjoud)
     const activeBtn = document.querySelector(`.menu-btn[onclick="switchTab('${tabId}')"]`);
     if (activeBtn) {
@@ -1536,6 +1545,279 @@ async function runPipeline(event) {
 
 }
 // ==========================================
+// VOICE CHATBOT (§5.6, NEW 2026-08-XX)
+// ==========================================
+// Real as of this section: mic recording -> POST /api/stt/transcribe (now a
+// real Whisper call, not the old hardcoded stub — see app.py).
+// NOT real yet, clearly marked below: getBotReply() (no /api/llm/chat route
+// exists yet) and TTS playback on the bot's audio-play-btn (no tts_engine.py
+// yet either). Both are one-function swaps once those backend pieces exist
+// — same shape as sendChatMessage()'s real fetch() call below, not a
+// rewrite.
+
+let chatMediaRecorder = null;
+let chatAudioChunks = [];
+let chatIsRecording = false;
+
+function escapeHtml(text) {
+    const div = document.createElement('div');
+    div.textContent = text;
+    return div.innerHTML;
+}
+
+function addChatMessage(text, sender) {
+    // sender: 'user' or 'bot'. Mirrors the exact bubble markup already in
+    // chatbot.html's static mock messages, so a real message looks
+    // identical to the mock ones did.
+    const messagesContainer = document.querySelector('#page-chatbot .chat-messages');
+    if (!messagesContainer) return null;
+
+    const messageDiv = document.createElement('div');
+    messageDiv.className = `message ${sender}`;
+
+    if (sender === 'user') {
+        messageDiv.innerHTML = `
+            <div class="msg-bubble">${escapeHtml(text)}</div>
+            <div class="msg-icon"><i class="far fa-user"></i></div>
+        `;
+    } else {
+        messageDiv.innerHTML = `
+            <div class="msg-icon"><img src="/static/logo-ooredoo.png" alt="bot"></div>
+            <div class="msg-bubble">
+                ${escapeHtml(text)}
+                <button class="audio-play-btn"><i class="fas fa-volume-up"></i></button>
+            </div>
+        `;
+    }
+    messagesContainer.appendChild(messageDiv);
+    messagesContainer.scrollTop = messagesContainer.scrollHeight;
+    return messageDiv;
+}
+
+async function getBotReply(userText) {
+    // REAL as of §5.6 continued — was a placeholder returning a fixed
+    // string. Same fetch/status-check shape as every other real call in
+    // this file (see runPipeline() for the reference pattern this matches).
+    try {
+        const response = await fetch('/api/llm/chat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ message: userText })
+        });
+        const data = await response.json();
+        if (data.status === 'success') {
+            return data.reply;
+        } else {
+            return `[Error: ${data.message}]`;
+        }
+    } catch (error) {
+        return `[Connection error: ${error.message}]`;
+    }
+}
+
+async function synthesizeSpeech(text) {
+    // NEW (§5.6, 2026-08-07) — first real TTS call from the frontend.
+    // Returns null on failure rather than throwing: a broken TTS call
+    // shouldn't take down a text reply that already succeeded, it should
+    // just mean no audio is available for this one message.
+    try {
+        const response = await fetch('/api/tts/synthesize', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ text: text })
+        });
+        const data = await response.json();
+        if (data.status === 'success') {
+            return data.audio_path;
+        }
+        console.error('TTS synthesis failed:', data.message);
+        return null;
+    } catch (error) {
+        console.error('TTS connection error:', error);
+        return null;
+    }
+}
+
+async function sendChatMessage() {
+    const chatInput = document.querySelector('#page-chatbot .input-wrapper input[type="text"]');
+    if (!chatInput) return;
+    const text = chatInput.value.trim();
+    if (!text) return;
+
+    addChatMessage(text, 'user');
+    chatInput.value = '';
+
+    const botText = await getBotReply(text);
+    const botMessageDiv = addChatMessage(botText, 'bot');
+
+    // NEW (2026-08-08): a real pending state on the play button — CPU TTS
+    // generation is now confirmed, from the service's own logs, to take
+    // roughly 7 minutes per message on this hardware. Leaving the button
+    // silent and inert for that long would look identical to something
+    // broken. This makes the real wait visible instead.
+    const playBtn = botMessageDiv ? botMessageDiv.querySelector('.audio-play-btn') : null;
+    if (playBtn) {
+        const icon = playBtn.querySelector('i');
+        if (icon) icon.className = 'fas fa-spinner fa-spin';
+        playBtn.title = 'Generating audio — this can take several minutes on this hardware';
+        playBtn.disabled = true;
+    }
+
+    synthesizeSpeech(botText).then((audioPath) => {
+        if (!playBtn) return;
+        const icon = playBtn.querySelector('i');
+        if (audioPath) {
+            if (icon) icon.className = 'fas fa-volume-up';
+            playBtn.title = '';
+            playBtn.disabled = false;
+            playBtn.addEventListener('click', () => {
+                new Audio(audioPath).play();
+            });
+        } else {
+            // TTS failed — a distinct icon instead of a spinner that never
+            // resolves, so a real failure looks different from "still working".
+            if (icon) icon.className = 'fas fa-exclamation-triangle';
+            playBtn.title = 'Audio generation failed';
+        }
+    });
+}
+
+function updateMicButtonState(recording) {
+    const micBtn = document.querySelector('#page-chatbot .mic-btn');
+    if (!micBtn) return;
+    const icon = micBtn.querySelector('i');
+    if (recording) {
+        micBtn.classList.add('recording');
+        if (icon) icon.className = 'fas fa-stop';
+    } else {
+        micBtn.classList.remove('recording');
+        if (icon) icon.className = 'fas fa-microphone';
+    }
+}
+
+async function toggleMicRecording() {
+    if (!chatIsRecording) {
+        try {
+            const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            chatMediaRecorder = new MediaRecorder(stream);
+            chatAudioChunks = [];
+            chatMediaRecorder.ondataavailable = (event) => chatAudioChunks.push(event.data);
+            chatMediaRecorder.onstop = handleRecordingStop;
+            chatMediaRecorder.start();
+            chatIsRecording = true;
+            updateMicButtonState(true);
+        } catch (error) {
+            alert("Microphone access denied or unavailable: " + error.message);
+        }
+    } else {
+        chatMediaRecorder.stop();
+        chatIsRecording = false;
+        updateMicButtonState(false);
+    }
+}
+
+async function handleRecordingStop() {
+    // Release the mic regardless of what happens next — holding it open
+    // after the recording ends would leave the browser's mic indicator on.
+    chatMediaRecorder.stream.getTracks().forEach(track => track.stop());
+
+    const audioBlob = new Blob(chatAudioChunks, { type: 'audio/webm' });
+    const chatInput = document.querySelector('#page-chatbot .input-wrapper input[type="text"]');
+    const originalPlaceholder = chatInput ? chatInput.placeholder : '';
+    if (chatInput) chatInput.placeholder = "Transcribing...";
+
+    try {
+        const formData = new FormData();
+        formData.append('file', audioBlob, 'recording.webm');
+
+        const response = await fetch('/api/stt/transcribe', {
+            method: 'POST',
+            body: formData
+        });
+        const data = await response.json();
+
+        if (data.status === 'success') {
+            if (chatInput) chatInput.value = data.transcription;
+        } else {
+            alert("Transcription failed: " + data.message);
+        }
+    } catch (error) {
+        alert("Connection error: " + error.message);
+    } finally {
+        if (chatInput) chatInput.placeholder = originalPlaceholder;
+    }
+}
+
+function initChatbotTab() {
+    const sendBtn = document.querySelector('#page-chatbot .send-btn');
+    const chatInput = document.querySelector('#page-chatbot .input-wrapper input[type="text"]');
+    const micBtn = document.querySelector('#page-chatbot .mic-btn');
+    const clearBtn = document.querySelector('#page-chatbot .btn-outline');
+
+    // dataset.wired guards against double-binding — switchTab('chatbot')
+    // fires initChatbotTab() every time this tab is opened, not just once.
+    if (sendBtn && !sendBtn.dataset.wired) {
+        sendBtn.addEventListener('click', sendChatMessage);
+        sendBtn.dataset.wired = 'true';
+    }
+    if (chatInput && !chatInput.dataset.wired) {
+        chatInput.addEventListener('keypress', (e) => {
+            if (e.key === 'Enter') sendChatMessage();
+        });
+        chatInput.dataset.wired = 'true';
+    }
+    if (micBtn && !micBtn.dataset.wired) {
+        micBtn.addEventListener('click', toggleMicRecording);
+        micBtn.dataset.wired = 'true';
+    }
+    if (clearBtn && !clearBtn.dataset.wired) {
+        clearBtn.addEventListener('click', () => {
+            const messagesContainer = document.querySelector('#page-chatbot .chat-messages');
+            if (messagesContainer) messagesContainer.innerHTML = '';
+        });
+        clearBtn.dataset.wired = 'true';
+    }
+
+    // NEW (2026-08-08): unlike the button wiring above, this runs every
+    // time the tab opens, on purpose, no dataset.wired guard — it should
+    // always reflect whatever's actually deployed right now, including a
+    // deploy made from Benchmarking since the last time this tab was open.
+    loadActiveModelPanel();
+}
+
+// NEW (2026-08-08): replaces the fake "ACTIVE MODEL" dropdown that showed
+// the same static label since the very first mockup — real data from the
+// same /api/deploy/status endpoint deployment_service.py's own tests
+// already proved correct.
+async function loadActiveModelPanel() {
+    const panel = document.getElementById('active-model-panel');
+    if (!panel) return;
+
+    try {
+        const response = await fetch('/api/deploy/status');
+        const data = await response.json();
+        if (data.status !== 'success') {
+            panel.innerHTML = `<div class="status-pill"><span class="dot"></span> Could not load status</div>`;
+            return;
+        }
+
+        const labels = { stt: 'STT', llm: 'LLM', tts: 'TTS' };
+        panel.innerHTML = Object.entries(labels).map(([key, label]) => {
+            const info = data.deployments[key] || {};
+            const dotClass = info.deployed ? 'green' : 'red';
+            const text = info.deployed
+                ? (info.run_id ? escapeHtml(info.run_id) : 'Deployed (manual path)')
+                : 'Untrained (no adapter)';
+            return `<div class="status-pill" style="margin-bottom:6px;" title="${escapeHtml(info.adapter_path || '')}">
+                <span class="dot ${dotClass}"></span> ${label}: ${text}
+            </div>`;
+        }).join('');
+    } catch (error) {
+        panel.innerHTML = `<div class="status-pill"><span class="dot"></span> Connection error</div>`;
+    }
+}
+
+// ==========================================
 // 4. AUTH & LOGOUT (PROTECTION DU DASHBOARD)
 // ==========================================
 
@@ -2209,6 +2491,11 @@ function renderBenchmarkTable(data) {
         }).join('');
 
     const rows = bmSortedRows(data);
+    // NEW (2026-08-08): which run wins on this modality's own headline
+    // metric, per PRIMARY_METRIC in benchmark_service.py — TTS has no key
+    // here at all (no automatic quality number exists for it), so this is
+    // naturally empty for TTS rather than needing a special case.
+    const primaryKey = data.primary_metric && data.primary_metric.key;
 
     body.innerHTML = rows.map(row => {
         const warn = (row.warning_labels || []).length
@@ -2220,6 +2507,11 @@ function renderBenchmarkTable(data) {
             return `<td class="${isWin ? 'bm-win' : ''} ${empty ? 'bm-cell-empty' : ''}">${bmFormat(value, col)}</td>`;
         }).join('');
 
+        const isPrimaryWinner = primaryKey && data.best[primaryKey] === row.run_id && data.rows.length > 1;
+        const winnerBadge = isPrimaryWinner
+            ? `<div style="font-size:11px;color:#16A34A;margin-top:3px;">🏆 Best by ${bmEsc(data.primary_metric.label)}</div>`
+            : '';
+
         return `<tr>
             <td>
                 <span class="bm-swatch" style="background:${bmColor(row.run_id)}"></span>
@@ -2228,8 +2520,43 @@ function renderBenchmarkTable(data) {
                 <div style="font-size:11px;color:#64748B;margin-top:3px;">
                     ${bmEsc(row.model_id || '—')}${row.environment ? ' · ' + bmEsc(row.environment) : ''}
                 </div>
+                ${winnerBadge}
+                <button onclick="deployBenchmarkRun('${bmEsc(benchmarkState.modelType)}', '${bmEsc(row.run_id)}')"
+                        style="margin-top:6px;font-size:11px;padding:3px 10px;border:1px solid #CBD5E1;
+                               border-radius:4px;background:#fff;cursor:pointer;">
+                    Deploy
+                </button>
             </td>${cells}</tr>`;
     }).join('');
+}
+
+// NEW (2026-08-08): the actual Deploy action — one explicit click, one run,
+// matching deployment_service.py's own design (see its header for why this
+// isn't automatic). Confirms first, since this changes what's actually
+// live, not a reversible UI-only action.
+async function deployBenchmarkRun(modelType, runId) {
+    const confirmed = confirm(
+        `Deploy "${runId}" as the live ${modelType.toUpperCase()} model?\n\n`
+        + `This updates configs/inference_config.yaml. The relevant server `
+        + `needs a restart afterward for it to actually take effect.`
+    );
+    if (!confirmed) return;
+
+    try {
+        const response = await fetch(`/api/deploy/${modelType}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ run_id: runId })
+        });
+        const data = await response.json();
+        if (data.status === 'success') {
+            alert(`Deployed.\n\n${data.note}`);
+        } else {
+            alert(`Deploy failed: ${data.message}`);
+        }
+    } catch (error) {
+        alert(`Connection error: ${error.message}`);
+    }
 }
 
 function bmSortedRows(data) {
