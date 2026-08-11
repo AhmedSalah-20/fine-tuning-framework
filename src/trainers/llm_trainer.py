@@ -34,7 +34,15 @@ class LLMTrainer(BaseTrainer):
 
     def _setup_environment(self):
         """🔥 Configure l'environnement GPU"""
-        os.environ["CUDA_VISIBLE_DEVICES"] = "0"
+        # CHANGED (2026-08-11): CUDA_VISIBLE_DEVICES="0" only forced when NOT
+        # using a distributed strategy. Real, concrete reason: leaving this
+        # hardcoded unconditionally would silently restrict DeepSpeed/FSDP to
+        # 1 GPU even on real multi-GPU hardware (e.g. Kaggle's 2x T4),
+        # defeating the entire point of adding them — a "multi-GPU ready"
+        # claim that's quietly false the moment someone actually tries it.
+        distributed_cfg = self.config.get("distributed") or {}
+        if not distributed_cfg.get("strategy"):
+            os.environ["CUDA_VISIBLE_DEVICES"] = "0"
         os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
         torch.cuda.empty_cache()
         print(f"✅ GPU: {torch.cuda.get_device_name(0) if self.device == 'cuda' else 'CPU'}")
@@ -62,10 +70,17 @@ class LLMTrainer(BaseTrainer):
         # autant ne pas laisser une deuxième occurrence de la même mine.
         from_pretrained_kwargs = {
             "quantization_config": bnb_config,
-            "device_map": {"": 0},
             "torch_dtype": torch.float16,
             "trust_remote_code": model_cfg.get("trust_remote_code", True),
         }
+        # CHANGED (2026-08-11): device_map={"": 0} only set when NOT using a
+        # distributed strategy — same reasoning as _setup_environment() above.
+        # DeepSpeed (ZeRO-3 in particular) and FSDP manage device placement
+        # themselves during initialization; an explicit device_map here would
+        # pin the whole model to GPU 0 regardless, silently defeating sharding.
+        distributed_cfg = self.config.get("distributed") or {}
+        if not distributed_cfg.get("strategy"):
+            from_pretrained_kwargs["device_map"] = {"": 0}
         if model_cfg.get("use_flash_attention_2"):
             from_pretrained_kwargs["attn_implementation"] = "flash_attention_2"
 
@@ -148,6 +163,12 @@ class LLMTrainer(BaseTrainer):
             # input_features via un stack conv, pas des embeddings) reste
             # non couvert. use_reentrant=False n'a pas cette contrainte.
             gradient_checkpointing_kwargs={"use_reentrant": False},
+            # NEW (Phase 6, 2026-08-11): {} unless self.config['distributed']
+            # sets a strategy — zero effect on existing behaviour by default.
+            # See distributed_training.py's header for the honest scope of
+            # what this actually proves vs. what still needs real multi-GPU
+            # hardware to validate.
+            **self.build_distributed_kwargs(),
         )
 
     def train(self, train_dataset, eval_dataset):

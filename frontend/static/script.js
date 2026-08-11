@@ -658,7 +658,170 @@ function onGridSearchToggle() {
     document.querySelectorAll('#grid-search-fields input').forEach(el => { el.disabled = !enabled; });
     document.getElementById('single-launch-btn').style.display = enabled ? 'none' : 'inline-flex';
     document.getElementById('grid-search-launch-btn').style.display = enabled ? 'inline-flex' : 'none';
+    // Hide Optuna card when Grid Search is enabled
+    const optunaCard = document.getElementById('optuna-card');
+    if (optunaCard) optunaCard.style.display = 'none';
     updateGridSearchSummary();
+}
+
+// ==========================================
+// OPTUNA OPTIMIZATION (Phase 6, 2026-08-08)
+// ==========================================
+
+let optunaPollHandle = null;
+let optunaLastSeenCellId = null;
+
+function onOptunaToggle() {
+    // Switch the active sweep mode between Grid Search and Optuna.
+    // Only one can be shown at a time — they share the single-runner
+    // constraint enforced by the backend.
+    const enabled = document.getElementById('optuna-enabled') &&
+                    document.getElementById('optuna-enabled').checked;
+
+    // If grid-search-enabled exists, uncheck it when Optuna is enabled
+    const gsToggle = document.getElementById('grid-search-enabled');
+    if (enabled && gsToggle) {
+        gsToggle.checked = false;
+        onGridSearchToggle();
+    }
+
+    const optunaCard = document.getElementById('optuna-card');
+    if (optunaCard) optunaCard.style.display = enabled ? 'block' : 'none';
+
+    // Show/hide the appropriate launch buttons
+    const singleBtn = document.getElementById('single-launch-btn');
+    if (singleBtn) singleBtn.style.display = enabled ? 'none' : 'inline-flex';
+    const optunaBtn = document.getElementById('optuna-launch-btn');
+    if (optunaBtn) optunaBtn.style.display = enabled ? 'inline-flex' : 'none';
+}
+
+async function launchOptuna(event) {
+    event.preventDefault();
+
+    const pipelineType = document.getElementById('lora-pipeline-type').value;
+    const runId = document.getElementById('lora-run-id').value.trim();
+    const statusEl = document.getElementById('lora-status-text');
+
+    if (!runId) {
+        alert("No Gold Run ID selected — run the Data Pipeline first.");
+        return;
+    }
+
+    const nTrials = parseInt(document.getElementById('optuna-n-trials')?.value || '10', 10);
+    const metric = document.getElementById('optuna-metric')?.value || 'eval_loss';
+
+    if (nTrials < 2 || nTrials > 60) {
+        alert("n_trials must be between 2 and 60.");
+        return;
+    }
+
+    if (!confirm(`Launch Optuna optimization — ${nTrials} trials, optimizing ${metric}?\n\nEach trial is a full training run. This will take ${nTrials} × the time of one run.`)) {
+        return;
+    }
+
+    const baseOverrides = collectBaseOverrides(pipelineType);
+    statusEl.innerHTML = `⏳ Launching Optuna sweep (${nTrials} trials)...`;
+    statusEl.style.color = "#7C3AED";
+
+    try {
+        const res = await fetch(`/api/training/optuna/start/${pipelineType}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                run_id: runId,
+                base_overrides: baseOverrides,
+                n_trials: nTrials,
+                metric: metric,
+                direction: metric === 'eval_wer' || metric === 'eval_loss' ? 'minimize' : 'minimize',
+            }),
+        });
+        const data = await res.json();
+
+        if (res.status === 202) {
+            statusEl.innerHTML = `🔬 Optuna running — <strong>${nTrials}</strong> trials, metric: <strong>${metric}</strong>`;
+            statusEl.style.color = "#7C3AED";
+
+            optunaLastSeenCellId = null;
+            startRealTrainingStream(pipelineType);  // reuse the existing SSE connection
+            startOptunaPollling(pipelineType, nTrials);
+        } else {
+            statusEl.innerHTML = `❌ ${data.message || 'Failed to start Optuna.'}`;
+            statusEl.style.color = "#dc2626";
+        }
+    } catch (err) {
+        statusEl.innerHTML = `❌ Connection error: ${err.message}`;
+        statusEl.style.color = "#dc2626";
+    }
+}
+
+function startOptunaPollling(pipelineType, totalTrials) {
+    if (optunaPollHandle) clearInterval(optunaPollHandle);
+
+    optunaPollHandle = setInterval(async () => {
+        try {
+            const res = await fetch(`/api/training/optuna/status/${pipelineType}`);
+            const data = await res.json();
+
+            const progressEl = document.getElementById('optuna-progress');
+            const bestEl = document.getElementById('optuna-best');
+
+            if (!data.active) {
+                clearInterval(optunaPollHandle);
+                optunaPollHandle = null;
+                const statusEl = document.getElementById('lora-status-text');
+                if (statusEl) {
+                    if (data.crashed) {
+                        // CHANGED (2026-08-10): was previously indistinguishable
+                        // from success — a dead thread from a real crash and a
+                        // genuinely finished sweep both showed "complete" before
+                        // this check existed.
+                        statusEl.innerHTML = `❌ Optuna crashed: ${data.error || 'unknown error'}`;
+                        statusEl.style.color = "#dc2626";
+                    } else {
+                        const best = data.best_value;
+                        statusEl.innerHTML = best != null
+                            ? `✅ Optuna complete — best value: <strong>${best.toFixed(4)}</strong>`
+                            : `⚠️ Optuna finished with no successful trials.`;
+                        statusEl.style.color = best != null ? "#16a34a" : "#dc2626";
+                    }
+                }
+                if (progressEl) {
+                    progressEl.textContent = data.crashed
+                        ? `Stopped early — ${(data.results || []).length}/${totalTrials} trials actually completed.`
+                        : `${(data.results || []).length}/${totalTrials} trials done.`;
+                }
+                return;
+            }
+
+            // Update progress display
+            const done = data.completed_trials || 0;
+            if (progressEl) {
+                progressEl.innerHTML = `Trial <strong>${done + 1}</strong> / ${totalTrials} running...`;
+            }
+            if (bestEl && data.best_value != null) {
+                bestEl.innerHTML = `Best so far: <strong>${data.best_value.toFixed(4)}</strong>`;
+            }
+
+            // Reconnect SSE stream when trial changes, exactly like Grid Search polling
+            const currentCellId = data.current_training_run_id;
+            if (currentCellId && currentCellId !== optunaLastSeenCellId) {
+                optunaLastSeenCellId = currentCellId;
+                if (optunaLastSeenCellId !== null) {
+                    startRealTrainingStream(pipelineType);
+                }
+            }
+        } catch { /* polling errors are transient */ }
+    }, 3000);
+}
+
+async function stopOptuna(pipelineType) {
+    const res = await fetch(`/api/training/optuna/stop/${pipelineType}`, { method: 'POST' });
+    const data = await res.json();
+    const statusEl = document.getElementById('lora-status-text');
+    if (statusEl) {
+        statusEl.innerHTML = `⏹ ${data.message || 'Optuna stopped.'}`;
+        statusEl.style.color = "#6b7280";
+    }
 }
 
 function updateGridSearchSummary() {

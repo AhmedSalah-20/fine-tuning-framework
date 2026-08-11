@@ -1,0 +1,16 @@
+artifact_uri: file:///C:/Users/ahmed/Desktop/ooredoo-ai-framework-main/ooredoo-ai-framework/mlruns/927896035976648191/520a504ff1f14f23876245562b0aa55e/artifacts
+deleted_time: 1786407717823
+end_time: 1786405575945
+entry_point_name: ''
+experiment_id: '927896035976648191'
+lifecycle_stage: deleted
+run_id: 520a504ff1f14f23876245562b0aa55e
+run_name: llm_optuna_t03_20260810_224401_733111
+run_uuid: 520a504ff1f14f23876245562b0aa55e
+source_name: ''
+source_type: 4
+source_version: ''
+start_time: 1786398249680
+status: 3
+tags: []
+user_id: ahmed

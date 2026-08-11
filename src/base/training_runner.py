@@ -510,8 +510,50 @@ class TrainingRunner:
 
             train_ds, eval_ds = self._load_gold_datasets()
 
+            # NEW (Phase 6, 2026-08-08): MLflow integration.
+            # CHANGED (2026-08-10): the original version called
+            # self._attach_callback(mlflow_cb), appending it to
+            # self.trainer.callbacks alongside TrainingProgressCallback below.
+            # That's wrong — HuggingFace's own Trainer expects EVERY item in
+            # that list to implement the full TrainerCallback interface
+            # (on_init_end, on_step_begin, etc.), not just this project's own
+            # push(event, data) method. Confirmed by a real crash on all 10
+            # trials of a live Optuna sweep: AttributeError: 'MLflowLogging
+            # Callback' object has no attribute 'on_init_end', raised from
+            # inside transformers' callback_handler before training could
+            # even start. Fixed by wrapping self.push itself instead — MLflow
+            # observes the exact same event stream TrainingProgressCallback
+            # already funnels everything through below, without needing to
+            # pretend to be a full HuggingFace-native callback. Must happen
+            # BEFORE TrainingProgressCallback is constructed, since it
+            # captures whatever self.push IS at that moment — wrapping after
+            # would silently do nothing.
+            try:
+                import os
+                tracking_uri = os.environ.get("MLFLOW_TRACKING_URI", "mlruns")
+                from src.base.mlflow_callback import MLflowLoggingCallback
+                mlflow_cb = MLflowLoggingCallback(
+                    run_id=self.run_id,
+                    model_type=self.model_type,
+                    config=self.trainer.config if hasattr(self.trainer, "config") else {},
+                    tracking_uri=tracking_uri,
+                )
+                _original_push = self.push
+
+                def _push_with_mlflow(event, data, _orig=_original_push, _mlf=mlflow_cb):
+                    result = _orig(event, data)
+                    try:
+                        _mlf.push(event, data)
+                    except Exception:   # noqa: BLE001
+                        pass  # MLflow is never allowed to break a real training run
+                    return result
+
+                self.push = _push_with_mlflow
+            except Exception:   # noqa: BLE001
+                pass  # MLflow is never allowed to break a real training run
+
             callback = TrainingProgressCallback(
-                push=self.push,
+                push=self.push,   # the wrapped version, if MLflow attached successfully above
                 stop_event=self.stop_event,
                 run_id=self.run_id,
                 model_type=self.model_type,

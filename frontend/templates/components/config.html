@@ -141,6 +141,98 @@
 
         <p id="grid-search-summary" style="margin-top:10px; font-size:13px; color:#334155;"></p>
     </div>
+    <div class="config-row" style="margin-top: 12px; padding-top: 12px; border-top: 1px solid #e2e8f0;">
+    <label class="toggle-label" style="display:flex; align-items:center; gap:8px; cursor:pointer;">
+        <input type="checkbox" id="optuna-enabled" onchange="onOptunaToggle()">
+        <span style="font-weight:600; font-size:13px;">
+            🔬 Use Optuna Optimization
+        </span>
+        <span style="font-size:11px; color:#6b7280; margin-left:4px;">
+            (smarter than Grid Search — explores automatically)
+        </span>
+    </label>
+</div>
+ 
+<!-- Optuna Config Card (hidden until toggle enabled) -->
+<div id="optuna-card" style="display:none; margin-top:12px; background:#faf5ff;
+     border:1px solid #c4b5fd; border-radius:8px; padding:16px;">
+ 
+    <div style="font-size:13px; font-weight:700; color:#7c3aed; margin-bottom:12px;">
+        🔬 OPTUNA OPTIMIZATION CONFIG
+    </div>
+ 
+    <!-- n_trials -->
+    <div class="config-row" style="margin-bottom:10px;">
+        <label style="font-size:12px; color:#374151; display:block; margin-bottom:4px;">
+            Number of Trials
+            <span style="font-size:11px; color:#6b7280;">(each trial = one full training run)</span>
+        </label>
+        <input type="number" id="optuna-n-trials" value="10" min="2" max="60"
+               style="width:80px; padding:5px 8px; border:1px solid #c4b5fd;
+                      border-radius:6px; font-size:13px;">
+        <span style="font-size:11px; color:#6b7280; margin-left:8px;">max 60</span>
+    </div>
+ 
+    <!-- Metric to optimize -->
+    <div class="config-row" style="margin-bottom:10px;">
+        <label style="font-size:12px; color:#374151; display:block; margin-bottom:4px;">
+            Metric to Optimize
+        </label>
+        <select id="optuna-metric"
+                style="padding:5px 8px; border:1px solid #c4b5fd; border-radius:6px;
+                       font-size:13px; background:#fff;">
+            <option value="eval_loss">eval_loss (LLM / TTS)</option>
+            <option value="eval_wer">eval_wer (STT — Word Error Rate)</option>
+            <option value="eval_cer">eval_cer (STT — Char Error Rate)</option>
+        </select>
+    </div>
+ 
+    <!-- What Optuna sweeps (informational — from default_search_space()) -->
+    <div style="font-size:11px; color:#6b7280; background:#ede9fe; border-radius:6px;
+                padding:8px 10px; margin-bottom:12px;">
+        <strong>Optuna explores automatically:</strong>
+        lora_r ∈ {8, 16, 32} · lora_alpha ∈ {16, 32, 64} ·
+        lora_dropout ∈ [0, 0.1] · learning_rate ∈ [1e-5, 5e-4]
+        <br>Uses TPE sampler (smarter than random, same compute cost).
+    </div>
+ 
+    <!-- Live progress during a sweep -->
+    <div id="optuna-progress" style="font-size:12px; color:#7c3aed; min-height:16px;"></div>
+    <div id="optuna-best" style="font-size:12px; color:#16a34a; min-height:16px;"></div>
+ 
+    <!-- Launch and Stop buttons -->
+    <div style="display:flex; gap:8px; margin-top:12px;">
+        <button id="optuna-launch-btn"
+                onclick="launchOptuna(event)"
+                style="display:inline-flex; align-items:center; gap:6px; padding:8px 16px;
+                       background:#7c3aed; color:#fff; border:none; border-radius:6px;
+                       font-size:13px; font-weight:600; cursor:pointer;">
+            🔬 Launch Optuna
+        </button>
+        <button onclick="stopOptuna(document.getElementById('lora-pipeline-type').value)"
+                style="display:inline-flex; align-items:center; gap:6px; padding:8px 12px;
+                       background:#fff; color:#7c3aed; border:1px solid #c4b5fd;
+                       border-radius:6px; font-size:13px; cursor:pointer;">
+            ⏹ Stop
+        </button>
+    </div>
+</div>
+ 
+<!--
+  MLflow Button — paste this wherever your header or sidebar links are.
+  Typically in the <header> or at the bottom of the left sidebar nav,
+  alongside existing navigation items.
+ 
+  When clicked, opens the MLflow UI in a new tab.
+  Make sure mlflow is running: `mlflow ui` from your project root.
+-->
+<a href="http://localhost:5000" target="_blank" rel="noopener"
+   style="display:inline-flex; align-items:center; gap:6px; padding:6px 12px;
+          background:#1d4ed8; color:#fff; border-radius:6px; font-size:12px;
+          font-weight:600; text-decoration:none; white-space:nowrap;"
+   title="Opens MLflow dashboard in a new tab — start with: mlflow ui">
+    📊 Open MLflow
+</a>
 
     <div class="launch-bar">
         <span class="config-summary" id="lora-config-summary">Config: <strong>loading...</strong></span>

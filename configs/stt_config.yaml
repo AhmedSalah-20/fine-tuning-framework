@@ -155,3 +155,32 @@ training:
   # JDID (Phase 2): gradient_checkpointing — wasn't set anywhere before,
   # Seq2SeqTrainingArguments never received it. Same toggle as llm_config.yaml.
   gradient_checkpointing: true
+
+
+# ============================================================================
+# ADD THIS as a new top-level section in configs/llm_config.yaml
+# (and the identical shape in configs/stt_config.yaml — both trainers read
+# self.config["distributed"] via the same shared BaseTrainer method).
+#
+# Sits alongside your existing top-level sections (model:, peft:, training:,
+# dataset:) — same nesting level, not inside any of them.
+#
+# Default state (strategy: null) = ZERO change to current behaviour. Every
+# run tonight before this feature existed is equivalent to this default.
+# ============================================================================
+
+distributed:
+  # null (current default) | "deepspeed" | "fsdp"
+  # Leave null for every local run on this machine — there's only 1 GPU,
+  # so enabling either here only proves the code path doesn't crash, not
+  # that real sharding works. See distributed_training.py's own header.
+  strategy: null
+
+  deepspeed:
+    zero_stage: 2          # 1, 2, or 3 — higher = more sharded, more overhead
+    offload_optimizer: false   # true = offload optimizer state to CPU RAM
+    offload_param: false       # only meaningful at zero_stage: 3
+
+  fsdp:
+    sharding_strategy: "full_shard"   # full_shard | shard_grad_op | no_shard | hybrid_shard
+    min_num_params: 100000000         # auto-wrap threshold, in param count

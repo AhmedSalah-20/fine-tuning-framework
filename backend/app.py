@@ -47,6 +47,7 @@ from src.base.grid_search_runner import (
 )
 from src.base import benchmark_service
 from src.base import deployment_service
+from src.base.optuna_runner import OptunaRunner
 from src.inference.stt_engine import STTEngine
 from src.inference.llm_engine import LLMEngine
 from src.inference.tts_client import TTSClient
@@ -242,6 +243,17 @@ class GridSearchStartRequest(BaseModel):
     preset: Optional[str] = None
     base_overrides: Dict[str, Any] = {}
     grid_axes: Dict[str, List[Any]] = {}
+
+
+# NEW (Phase 6, 2026-08-08): body for POST /api/training/optuna/start/{model_type}
+class OptunaStartRequest(BaseModel):
+    run_id: str
+    environment: str = "local"
+    preset: Optional[str] = None
+    base_overrides: Dict[str, Any] = {}
+    n_trials: int = 10
+    metric: str = "eval_loss"
+    direction: str = "minimize"
 
 # 🚨 زيد هذا هنا باش FastAPI يفهم الـ Credentials
 class LoginCredentials(BaseModel):
@@ -1243,6 +1255,139 @@ async def grid_search_stop(model_type: str):
     sweep.stop()
     return {"status": "success", "message": "Arrêt demandé — la cellule en cours finit, puis le sweep s'arrête.",
             "sweep_status": sweep.status_dict()}
+
+
+# NEW (Phase 6, 2026-08-08): Optuna routes — mirror Grid Search's exact
+# structure so the frontend can treat them symmetrically.
+_optuna_runner = None
+
+def _get_optuna_runner():
+    return _optuna_runner
+
+def _set_optuna_runner(runner):
+    global _optuna_runner
+    _optuna_runner = runner
+
+
+@app.post("/api/training/optuna/start/{model_type}")
+async def optuna_start(model_type: str, request: OptunaStartRequest):
+    from src.base.optuna_runner import OptunaRunner
+    if model_type not in _CONFIG_MAP:
+        return JSONResponse(status_code=400, content={
+            "status": "error", "message": f"Unknown model type: {model_type}"
+        })
+
+    active = get_active_runner()
+    if active is not None and active.is_running():
+        return JSONResponse(status_code=409, content={
+            "status": "error", "message": "Un entraînement est déjà en cours.",
+            "active": active.status_dict(),
+        })
+    if sweep_is_active():
+        return JSONResponse(status_code=409, content={
+            "status": "error", "message": "Un Grid Search est déjà en cours.",
+        })
+    existing = _get_optuna_runner()
+    if existing is not None and existing._thread and existing._thread.is_alive():
+        return JSONResponse(status_code=409, content={
+            "status": "error", "message": "Un sweep Optuna est déjà en cours.",
+        })
+
+    dataset_gold_dir = Path("outputs") / "gold" / model_type / request.run_id
+    if not (dataset_gold_dir / "train").exists():
+        return JSONResponse(status_code=400, content={
+            "status": "error",
+            "message": f"Aucune donnée Gold trouvée pour run_id={request.run_id!r}.",
+        })
+
+    if request.n_trials > 60:
+        return JSONResponse(status_code=400, content={
+            "status": "error", "message": "n_trials max is 60.",
+        })
+
+    from src.base.config_manager import ConfigManager
+    cm = ConfigManager(model_type, _CONFIG_MAP[model_type], request.base_overrides or {})
+    if request.environment:
+        cm.apply_environment(request.environment)
+    if request.preset:
+        cm.apply_preset(request.preset)
+
+    runner = OptunaRunner(
+        model_type=model_type,
+        dataset_run_id=request.run_id,
+        base_config=cm.merged(),
+        n_trials=request.n_trials,
+        metric=request.metric,
+        direction=request.direction,
+    )
+    _set_optuna_runner(runner)
+
+    try:
+        runner.start()
+    except Exception as exc:
+        _set_optuna_runner(None)
+        return JSONResponse(status_code=500, content={
+            "status": "error", "message": f"Démarrage Optuna impossible: {exc}",
+        })
+
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        if get_active_runner() is not None or not runner._thread.is_alive():
+            break
+        await asyncio.sleep(0.05)
+
+    return JSONResponse(status_code=202, content={
+        "status": "success",
+        "message": f"Optuna sweep lancé — {request.n_trials} trial(s), metric={request.metric}.",
+        "sweep_id": runner.sweep_id,
+        "n_trials": request.n_trials,
+        "metric": request.metric,
+        "stream_url": f"/api/training/stream/{model_type}",
+    })
+
+
+@app.get("/api/training/optuna/status/{model_type}")
+async def optuna_status(model_type: str):
+    """CHANGED (2026-08-10): a crashed sweep and a genuinely completed one
+    both leave the background thread dead — the original version only
+    checked thread-alive and reported both as "complete". Now surfaces
+    runner.crashed / last_trial_error explicitly, confirmed by a real
+    crash on this exact endpoint during testing that silently showed
+    "10/10 trials done" for a sweep that failed on trial 1."""
+    runner = _get_optuna_runner()
+    if runner is None or not (runner._thread and runner._thread.is_alive()):
+        return {
+            "status": "success", "active": False,
+            "crashed": bool(runner and runner.crashed),
+            "error": runner.last_trial_error if runner else None,
+            "results": runner.results if runner else [],
+            "best_params": runner.best_params if runner else None,
+            "best_value": runner.best_value if runner else None,
+        }
+    completed = len(runner.results)
+    active_runner = get_active_runner()
+    return {
+        "status": "success", "active": True,
+        "sweep_id": runner.sweep_id,
+        "n_trials": runner.n_trials,
+        "completed_trials": completed,
+        "pct": round(100 * completed / runner.n_trials, 1) if runner.n_trials else 0,
+        "current_training_run_id": active_runner.run_id if active_runner else None,
+        "best_params": runner.best_params,
+        "best_value": runner.best_value,
+        "results": runner.results,
+    }
+
+
+@app.post("/api/training/optuna/stop/{model_type}")
+async def optuna_stop(model_type: str):
+    runner = _get_optuna_runner()
+    if runner is None or not (runner._thread and runner._thread.is_alive()):
+        return JSONResponse(status_code=404, content={
+            "status": "error", "message": "Aucun sweep Optuna actif.",
+        })
+    runner.stop()
+    return {"status": "success", "message": "Arrêt Optuna demandé."}
 
 
 # --- utile pour débugger / polling de secours ---------------------------------

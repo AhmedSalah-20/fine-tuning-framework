@@ -75,6 +75,19 @@ class BaseTrainer(ABC):
         train_cfg = self.config.get("training", {})
         return build_quantization_config_from_dict(self.config["peft"], bf16=bool(train_cfg.get("bf16")))
 
+    # NEW (Phase 6, 2026-08-11): shared with LLMTrainer and STTTrainer —
+    # both use a real transformers.Trainer subclass, so the same
+    # deepspeed=/fsdp= TrainingArguments kwargs apply to both identically.
+    # Does NOT apply to ChatterboxTrainer (hand-rolled loop, no HF Trainer)
+    # — see distributed_training.py's own header for why.
+    def build_distributed_kwargs(self):
+        """Returns extra kwargs to merge into TrainingArguments(...) for
+        self.config['distributed'] — {} (no change to existing behaviour)
+        if that section is absent or strategy is null, which is the
+        default for every trainer run before this feature existed."""
+        from src.base.distributed_training import build_distributed_kwargs
+        return build_distributed_kwargs(self.config.get("distributed"))
+
     def apply_lora(self, model):
         """Wraps an ALREADY-LOADED model with get_peft_model(), calling
         prepare_model_for_kbit_training() first if 4-bit is on. Use this when
