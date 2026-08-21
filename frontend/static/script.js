@@ -1,4 +1,29 @@
 // ==========================================
+// FIXED (OI-14): server-side role checks (backend/app.py's require_role())
+// need to see who's calling — patched globally onto window.fetch, once,
+// here, instead of editing every individual fetch() call site across this
+// file (~25 of them). Any call that doesn't already send X-User-Email gets
+// it added automatically from the same localStorage.userEmail login.html
+// already sets; a call that sets its own X-User-Email is left alone. Public
+// routes (login, signup, health) ignore the extra header harmlessly.
+// ==========================================
+(function () {
+    const realFetch = window.fetch;
+    window.fetch = function (input, init) {
+        const email = localStorage.getItem("userEmail");
+        if (email) {
+            init = init || {};
+            const headers = new Headers(init.headers || {});
+            if (!headers.has("X-User-Email")) {
+                headers.set("X-User-Email", email);
+            }
+            init.headers = headers;
+        }
+        return realFetch(input, init);
+    };
+})();
+
+// ==========================================
 // ADVANCED CONFIG SCHEMA — mirrors stt_config.yaml / tts_config.yaml / llm_config.yaml
 // ==========================================
 const PIPELINE_SCHEMA = {
@@ -1290,7 +1315,11 @@ function startRealTrainingStream(modelType) {
     if (consoleBox) consoleBox.innerHTML = '';
     resetStopButton();
 
-    trainingEventSource = new EventSource(`/api/training/stream/${modelType}`);
+    // FIXED (OI-14): EventSource can't set custom headers at all, so the
+    // backend's require_mlops() check for this route falls back to a
+    // ?user_email= query param instead of X-User-Email for this one call.
+    const authedEmail = encodeURIComponent(localStorage.getItem("userEmail") || "");
+    trainingEventSource = new EventSource(`/api/training/stream/${modelType}?user_email=${authedEmail}`);
 
     // 'open' = la connexion HTTP est établie (avant même la première frame de
     // données) — c'est le signal le plus rapide possible pour "on est connecté".

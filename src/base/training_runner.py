@@ -310,7 +310,14 @@ class TrainingRunner:
 
         self._trainer_cls = trainer_cls
 
-        self.queue: "queue.Queue" = queue.Queue(maxsize=MAX_QUEUE)
+        # FIXED (OI-13): used to be one shared queue.Queue — a live tail read via
+        # get_nowait() CONSUMES each frame, so with two SSE clients open on the
+        # same run, each frame went to whichever one happened to poll first, never
+        # both. Now each SSE connection gets its own queue via subscribe()/
+        # unsubscribe(); _enqueue() fans every frame out to all of them. history/
+        # replay() were already safe for multiple readers (they only ever read a
+        # shared list under a lock) — only this live-tail path was single-reader.
+        self._subscribers: List["queue.Queue"] = []
         self.stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         # RLock et pas Lock: _set_status() appelle push() qui reprend le même lock.
@@ -387,6 +394,23 @@ class TrainingRunner:
 
     # -- Queue / events -----------------------------------------------------
 
+    def subscribe(self) -> "queue.Queue":
+        """One call per SSE connection (Step 3) — returns a fresh, private queue
+        that will receive every frame pushed from this point on, independently
+        of any other subscriber. Pair with unsubscribe() when the connection
+        closes, or the list grows unbounded across reconnects."""
+        q: "queue.Queue" = queue.Queue(maxsize=MAX_QUEUE)
+        with self._lock:
+            self._subscribers.append(q)
+        return q
+
+    def unsubscribe(self, q: "queue.Queue") -> None:
+        with self._lock:
+            try:
+                self._subscribers.remove(q)
+            except ValueError:
+                pass  # already removed — a double-unsubscribe must stay a safe no-op
+
     def push(self, event: str, data: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
             self.seq += 1
@@ -413,19 +437,27 @@ class TrainingRunner:
 
     def _enqueue(self, frame) -> None:
         """
-        Non bloquant, toujours. Si la queue est pleine (aucun EventSource ouvert),
-        on drop le frame le plus ancien. Un put() bloquant ici ferait geler
-        l'entraînement dès que le navigateur est fermé — bug silencieux garanti.
+        Non bloquant, toujours. Fans the same frame out to every subscriber's
+        own queue (OI-13) — each SSE connection gets a full, independent copy
+        of the live stream instead of competing for items off one shared queue.
+        Si une queue de subscriber est pleine (ce client-là est en retard / son
+        onglet est fermé), on drop le frame le plus ancien DE CETTE queue-là
+        uniquement — un abonné lent ne doit jamais affamer ou bloquer les autres.
+        Un put() bloquant ici ferait geler l'entraînement dès qu'un seul
+        navigateur est fermé — bug silencieux garanti.
         """
-        while True:
-            try:
-                self.queue.put_nowait(frame)
-                return
-            except queue.Full:
+        with self._lock:
+            subscribers = list(self._subscribers)
+        for q in subscribers:
+            while True:
                 try:
-                    self.queue.get_nowait()
-                except queue.Empty:
-                    return
+                    q.put_nowait(frame)
+                    break
+                except queue.Full:
+                    try:
+                        q.get_nowait()
+                    except queue.Empty:
+                        break
 
     # -- Persistance de l'historique (NOUVEAU Phase 4) ------------------------
 

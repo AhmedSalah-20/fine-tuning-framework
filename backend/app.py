@@ -15,7 +15,8 @@ import os
 import soundfile as sf
 import smtplib
 import copy
-from fastapi import FastAPI, UploadFile, Form, File, HTTPException, Request, Header, Depends, Response
+from fastapi import FastAPI, UploadFile, Form, File, HTTPException, Request, Header, Depends, Response, Query
+from werkzeug.security import generate_password_hash, check_password_hash
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.templating import Jinja2Templates
@@ -363,16 +364,54 @@ class DeployRequest(BaseModel):
 # ==========================================
 # 5. DEPENDENCIES & HELPER FUNCTIONS
 # ==========================================
-def verify_admin(x_user_email: str = Header(None)):
-    """تثبت هل الـ Email اللي بعث الـ Request عندو رول Admin في الـ DB"""
-    if not x_user_email:
-        raise HTTPException(status_code=401, detail="Action non autorisée. Email manquant.")
-    
-    user = USERS_DB.get(x_user_email)
-    if not user or user["role"] != "Administrateur":
-        raise HTTPException(status_code=403, detail="Accès refusé. Réservé à l'Administrateur.")
-    
-    return x_user_email
+# FIXED (OI-14): role checking used to only ever happen in the frontend
+# (script.js hiding tabs a role shouldn't see) — nothing stopped a direct API
+# call from bypassing that entirely. require_role() is the one place every
+# route below now checks a caller's real role against USERS_DB, generalized
+# from the single admin-only check that used to live here as verify_admin().
+#
+# Accepts the email via EITHER the X-User-Email header (every regular fetch()
+# call, patched in globally by script.js) OR a user_email query param — the
+# live training SSE route uses EventSource, which cannot set custom headers
+# at all, so it authenticates via the query string instead (same mechanism
+# ?after_seq= already uses on that route).
+def require_role(*allowed_roles: str):
+    def _check(
+        x_user_email: str = Header(None),
+        user_email: Optional[str] = Query(None),
+    ):
+        raw_email = x_user_email or user_email
+        if not raw_email:
+            raise HTTPException(status_code=401, detail="Action non autorisée. Email manquant.")
+
+        email = raw_email.strip().lower()
+        user = USERS_DB.get(email)
+        if not user or user.get("status") != "active" or user["role"] not in allowed_roles:
+            raise HTTPException(status_code=403, detail="Accès refusé pour ce rôle.")
+
+        return email
+    return _check
+
+
+def _password_matches(stored_password: str, provided_password: str) -> bool:
+    """FIXED (OI-14): stored_password may be a real werkzeug hash (any user
+    created after this fix, or any pre-fix user who has since logged in once —
+    see the lazy migration in login() below) or legacy plaintext (every user
+    created before this fix, including the default directeur@ooredoo.tn
+    account load_db() creates). A werkzeug hash always starts with a real
+    algorithm prefix plaintext never would, so this never needs a stored
+    flag to tell the two apart."""
+    if stored_password.startswith(("pbkdf2:", "scrypt:")):
+        return check_password_hash(stored_password, provided_password)
+    return stored_password == provided_password
+
+
+verify_admin = require_role("Administrateur")  # kept under its original name — both
+                                                # existing Depends(verify_admin) call
+                                                # sites need no change
+require_admin = verify_admin
+require_mlops = require_role("MLOps Engineer")
+require_any_role = require_role("Administrateur", "MLOps Engineer")
 
 
 def audio_to_base64(audio_array, sampling_rate) -> str:
@@ -411,7 +450,7 @@ async def get_dashboard(request: Request):
 
 # 2. زيد الـ Route هذا باش نجيبو بيه المستعملين الكل
 @app.get("/api/users")
-async def get_all_users():
+async def get_all_users(admin_email: str = Depends(require_admin)):
     users_list = []
     for email, data in USERS_DB.items():
        
@@ -429,7 +468,7 @@ async def get_all_users():
     return {"status": "success", "users": users_list}
 
 @app.put("/api/users/status")
-async def update_user_status(update_data: UserStatusUpdate):
+async def update_user_status(update_data: UserStatusUpdate, admin_email: str = Depends(require_admin)):
     email = update_data.email.strip().lower() # 🚨 ديما نظف الايميل
     
     if email in USERS_DB:
@@ -448,7 +487,7 @@ async def update_user_status(update_data: UserStatusUpdate):
     raise HTTPException(status_code=404, detail="Utilisateur non trouvé")
 
 @app.put("/api/users/edit")
-async def edit_user(user_edit: UserEditModel):
+async def edit_user(user_edit: UserEditModel, admin_email: str = Depends(require_admin)):
     # 🚨 1. تنظيف الايميل
     clean_email = user_edit.email.strip().lower() 
     
@@ -465,7 +504,7 @@ async def edit_user(user_edit: UserEditModel):
 
 # 🚨 1. هذي لازمها تكون من الفوق (خاطر الرابط متاعها ثابت)
 @app.delete("/api/users/delete")
-async def delete_user_by_body(user_del: UserDeleteModel):
+async def delete_user_by_body(user_del: UserDeleteModel, admin_email: str = Depends(require_admin)):
     target_email = user_del.email.strip().lower()
     print(f"\n---> 🔍 On cherche à supprimer : '{target_email}'")
     
@@ -481,7 +520,7 @@ async def delete_user_by_body(user_del: UserDeleteModel):
 
 # 🚨 2. وهذي لازمها تكون تحتها (خاطر فاها {email} متغيرة)
 @app.delete("/api/users/{email}")
-async def delete_user_by_url(email: str):  
+async def delete_user_by_url(email: str, admin_email: str = Depends(require_admin)):
     clean_email = email.strip().lower()
     
     if clean_email in USERS_DB:
@@ -513,7 +552,7 @@ async def signup(new_user: SignupModel):
         "username": new_user.username,               # 🚨 تسجيل الاسم
         "department": new_user.department,           # 🚨 تسجيل القسم
         "sub_department": new_user.sub_department,   # 🚨 تسجيل القسم الفرعي
-        "password": new_user.password,
+        "password": generate_password_hash(new_user.password),  # FIXED (OI-14): was plaintext
         "role": new_user.role,
         "status": "pending" 
     }
@@ -538,9 +577,18 @@ async def login(credentials: LoginCredentials, response: Response):
     user_email = raw_email.strip().lower()
     user_password = credentials.password
 
-    if user_email in USERS_DB and USERS_DB[user_email]["password"] == user_password:
+    if user_email in USERS_DB and _password_matches(USERS_DB[user_email]["password"], user_password):
         db_user = USERS_DB[user_email]
-        
+
+        # FIXED (OI-14): lazy migration — a legacy plaintext password that
+        # just matched gets rehashed and saved right here, so this account
+        # is a real hash from this point on. No bulk migration script, no
+        # forced password reset, and this covers the default
+        # directeur@ooredoo.tn account load_db() creates the same way.
+        if not db_user["password"].startswith(("pbkdf2:", "scrypt:")):
+            db_user["password"] = generate_password_hash(user_password)
+            save_db(USERS_DB)
+
         # 🚨 2. نمنعوه من الدخول كانو مازال pending
         if db_user.get("status") == "pending":
             raise HTTPException(status_code=403, detail="Votre compte est en attente de validation par l'Administrateur.")
@@ -616,7 +664,7 @@ async def approve_user(
 # 9. PIPELINES EXECUTION ROUTES (LLM/STT/TTS)
 # ==========================================
 @app.post("/api/pipeline/llm/process")
-def process_llm_pipeline(request: PipelineRequest):
+def process_llm_pipeline(request: PipelineRequest, mlops_email: str = Depends(require_mlops)):
     try:
         logger.info(f"🚀 LLM Pipeline started for: {request.dataset_path}")
 
@@ -678,7 +726,7 @@ def process_llm_pipeline(request: PipelineRequest):
 
 
 @app.post("/api/pipeline/stt/process")
-def process_stt_pipeline(request: PipelineRequest):
+def process_stt_pipeline(request: PipelineRequest, mlops_email: str = Depends(require_mlops)):
     try:
         logger.info(f"🚀 STT Pipeline started for: {request.dataset_path}")
         
@@ -773,7 +821,7 @@ def process_stt_pipeline(request: PipelineRequest):
 
 
 @app.post("/api/pipeline/tts/process")
-def process_tts_pipeline(request: PipelineRequest):
+def process_tts_pipeline(request: PipelineRequest, mlops_email: str = Depends(require_mlops)):
     try:
         logger.info(f"🚀 TTS Pipeline started for: {request.dataset_path}")
         
@@ -883,7 +931,7 @@ def process_tts_pipeline(request: PipelineRequest):
 
 
 @app.get("/api/config/{model_type}")
-async def get_config(model_type: str, architecture: str | None = None):
+async def get_config(model_type: str, architecture: str | None = None, mlops_email: str = Depends(require_mlops)):
     """CHANGED (Phase 2): this route already existed but (a) had no 'tts' branch
     at all — a real gap, GET /api/config/tts always fell through to the error
     response — and (b) returned the raw YAML dict with no presets/environment
@@ -927,7 +975,7 @@ async def get_config(model_type: str, architecture: str | None = None):
 
 
 @app.post("/api/stt/transcribe")
-async def transcribe_audio(file: UploadFile = File(...)):
+async def transcribe_audio(file: UploadFile = File(...), user_email_auth: str = Depends(require_any_role)):
     """CHANGED (§5.6, 2026-08-XX): was a hardcoded stub returning the same
     fixed fake transcription regardless of what was actually uploaded. Real
     transcription now, via STTEngine.
@@ -976,7 +1024,7 @@ async def transcribe_audio(file: UploadFile = File(...)):
 
 
 @app.post("/api/tts/synthesize")
-async def synthesize_speech(request: TTSRequest):
+async def synthesize_speech(request: TTSRequest, user_email_auth: str = Depends(require_any_role)):
     """CHANGED (§5.6, 2026-08-07): was a hardcoded stub returning a fixed
     static file path regardless of input. Real synthesis now.
 
@@ -1034,7 +1082,7 @@ async def synthesize_speech(request: TTSRequest):
 # llm_pipeline.py's gold() method is the real source of truth, not
 # available in this session).
 @app.post("/api/llm/chat")
-async def chat_with_llm(request: ChatRequest):
+async def chat_with_llm(request: ChatRequest, user_email_auth: str = Depends(require_any_role)):
     try:
         reply = llm_engine.generate_reply(
             request.message,
@@ -1049,7 +1097,7 @@ async def chat_with_llm(request: ChatRequest):
 
 
 @app.get("/api/training/runs/{model_type}")
-async def list_training_runs(model_type: str):
+async def list_training_runs(model_type: str, mlops_email: str = Depends(require_mlops)):
     """NEW: lists run_ids under outputs/gold/{model_type}/ by scanning the
     filesystem — there's no run-tracking DB, this is a directory listing, not
     a query. Backs the LoRA & Quantization tab's Gold Run ID dropdown,
@@ -1118,12 +1166,12 @@ async def list_training_runs(model_type: str):
 
 
 @app.get("/api/training/status")
-async def get_training_status():
+async def get_training_status(mlops_email: str = Depends(require_mlops)):
     return training_state
 
 
 @app.post("/api/training/start/{model_type}")
-async def start_training(model_type: str, request: TrainingStartRequest):
+async def start_training(model_type: str, request: TrainingStartRequest, mlops_email: str = Depends(require_mlops)):
     global training_state
 
     if model_type not in _CONFIG_MAP:
@@ -1332,7 +1380,7 @@ async def start_training(model_type: str, request: TrainingStartRequest):
 # — jamais un bug dans un sens comme dans l'autre.
 
 @app.post("/api/training/grid-search/start/{model_type}")
-async def grid_search_start(model_type: str, request: GridSearchStartRequest):
+async def grid_search_start(model_type: str, request: GridSearchStartRequest, mlops_email: str = Depends(require_mlops)):
     if model_type not in _CONFIG_MAP:
         return JSONResponse(status_code=400, content={
             "status": "error", "message": f"Unknown model type: {model_type}",
@@ -1430,7 +1478,7 @@ async def grid_search_start(model_type: str, request: GridSearchStartRequest):
 
 
 @app.get("/api/training/grid-search/status/{model_type}")
-async def grid_search_status(model_type: str):
+async def grid_search_status(model_type: str, mlops_email: str = Depends(require_mlops)):
     """Polling — le frontend l'interroge pour savoir quand reconnecter son
     EventSource (voir note en tête de section) et pour peupler une barre de
     progression "cellule X / N"."""
@@ -1441,7 +1489,7 @@ async def grid_search_status(model_type: str):
 
 
 @app.post("/api/training/grid-search/stop/{model_type}")
-async def grid_search_stop(model_type: str):
+async def grid_search_stop(model_type: str, mlops_email: str = Depends(require_mlops)):
     """Arrête la cellule en cours PUIS annule toute la file restante —
     différent du bouton "Stop Training" existant, qui arrête seulement la
     cellule en cours et laisse le sweep enchaîner sur la suivante. Les deux
@@ -1471,7 +1519,7 @@ async def grid_search_stop(model_type: str):
 
 
 @app.post("/api/training/optuna/start/{model_type}")
-async def optuna_start(model_type: str, request: OptunaStartRequest):
+async def optuna_start(model_type: str, request: OptunaStartRequest, mlops_email: str = Depends(require_mlops)):
     from src.base.optuna_runner import OptunaRunner
     if model_type not in _CONFIG_MAP:
         return JSONResponse(status_code=400, content={
@@ -1543,7 +1591,7 @@ async def optuna_start(model_type: str, request: OptunaStartRequest):
 
 
 @app.get("/api/training/optuna/status/{model_type}")
-async def optuna_status(model_type: str):
+async def optuna_status(model_type: str, mlops_email: str = Depends(require_mlops)):
     """CHANGED (2026-08-10): a crashed sweep and a genuinely completed one
     both leave the background thread dead — the original version only
     checked thread-alive and reported both as "complete". Now surfaces
@@ -1576,7 +1624,7 @@ async def optuna_status(model_type: str):
 
 
 @app.post("/api/training/optuna/stop/{model_type}")
-async def optuna_stop(model_type: str):
+async def optuna_stop(model_type: str, mlops_email: str = Depends(require_mlops)):
     runner = get_active_sweep(model_type)
     if runner is None or not (runner._thread and runner._thread.is_alive()):
         return JSONResponse(status_code=404, content={
@@ -1588,7 +1636,7 @@ async def optuna_stop(model_type: str):
 
 # --- utile pour débugger / polling de secours ---------------------------------
 @app.get("/api/training/status/{model_type}")
-async def training_status(model_type: str):
+async def training_status(model_type: str, mlops_email: str = Depends(require_mlops)):
     runner = get_active_runner(model_type)
     if runner is None:
         return {"status": STATUS_IDLE, "is_running": False, "model_type": model_type}
@@ -1616,7 +1664,7 @@ def _sse_frame(event: str, data: dict) -> str:
 
 
 @app.get("/api/training/stream/{model_type}")
-async def stream_training(model_type: str, request: Request):
+async def stream_training(model_type: str, request: Request, mlops_email: str = Depends(require_mlops)):
     """Step 3. NOTE sur le nom d'event SSE: CLAUDE.md §10.3 décrit
     "event: log" générique, mais TrainingRunner.push() (Step 1) tague déjà
     chaque frame avec son propre type sémantique (log/eval/status/gpu/error/
@@ -1652,37 +1700,48 @@ async def stream_training(model_type: str, request: Request):
         # 2) Draine la queue live. get_nowait() est non-bloquant par nature —
         # pas besoin de run_in_executor ici, contrairement à Queue.get(timeout=…)
         # qui bloquerait la boucle asyncio.
-        last_activity = time.monotonic()
-        while True:
-            if await request.is_disconnected():
-                break
-            try:
-                frame = runner.queue.get_nowait()
-            except queue.Empty:
-                if not runner.is_running():
-                    # Le thread d'entraînement est fini ET la queue est vide
-                    # à cet instant précis: rien de plus ne sera jamais poussé.
-                    break
-                if time.monotonic() - last_activity > SSE_HEARTBEAT_EVERY:
-                    yield ": keep-alive\n\n"  # commentaire SSE, ignoré par EventSource
-                    last_activity = time.monotonic()
-                await asyncio.sleep(SSE_POLL_INTERVAL)
-                continue
-
+        #
+        # FIXED (OI-13): my_queue est une queue PRIVÉE à CETTE connexion SSE
+        # (runner.subscribe()), pas le runner.queue partagé d'avant — deux
+        # onglets ouverts sur le même run reçoivent chacun le flux complet
+        # maintenant, au lieu de se partager les frames au petit bonheur selon
+        # lequel des deux pollait en premier. unsubscribe() dans le finally
+        # évite d'accumuler des queues mortes à chaque reconnexion.
+        my_queue = runner.subscribe()
+        try:
             last_activity = time.monotonic()
-            if frame is None:
-                # Sentinelle poussée par TrainingRunner._run() dans son
-                # `finally` — signe explicite de fin de run, pas juste "queue
-                # momentanément vide".
-                break
-            if frame["seq"] <= last_seq:
-                # Déjà renvoyé via replay() ci-dessus — history et queue
-                # contiennent tous les deux chaque frame (push() alimente les
-                # deux), donc sans ce filtre un client qui se connecte pendant
-                # un run déjà en cours verrait chaque frame deux fois.
-                continue
-            yield _sse_frame(frame["event"], frame)
-            last_seq = frame["seq"]
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    frame = my_queue.get_nowait()
+                except queue.Empty:
+                    if not runner.is_running():
+                        # Le thread d'entraînement est fini ET la queue est vide
+                        # à cet instant précis: rien de plus ne sera jamais poussé.
+                        break
+                    if time.monotonic() - last_activity > SSE_HEARTBEAT_EVERY:
+                        yield ": keep-alive\n\n"  # commentaire SSE, ignoré par EventSource
+                        last_activity = time.monotonic()
+                    await asyncio.sleep(SSE_POLL_INTERVAL)
+                    continue
+
+                last_activity = time.monotonic()
+                if frame is None:
+                    # Sentinelle poussée par TrainingRunner._run() dans son
+                    # `finally` — signe explicite de fin de run, pas juste "queue
+                    # momentanément vide".
+                    break
+                if frame["seq"] <= last_seq:
+                    # Déjà renvoyé via replay() ci-dessus — history et queue
+                    # contiennent tous les deux chaque frame (push() alimente les
+                    # deux), donc sans ce filtre un client qui se connecte pendant
+                    # un run déjà en cours verrait chaque frame deux fois.
+                    continue
+                yield _sse_frame(frame["event"], frame)
+                last_seq = frame["seq"]
+        finally:
+            runner.unsubscribe(my_queue)
 
     return StreamingResponse(
         event_generator(),
@@ -1696,7 +1755,7 @@ async def stream_training(model_type: str, request: Request):
 
 
 @app.post("/api/training/stop/{model_type}")
-async def stop_training(model_type: str):
+async def stop_training(model_type: str, mlops_email: str = Depends(require_mlops)):
     """Step 4. Ne fait QUE lever stop_event — TrainingProgressCallback.on_step_end
     (déjà dans training_runner.py depuis le Step 1) est ce qui traduit ça en
     control.should_training_stop = True côté HF Trainer, au step suivant."""
@@ -1949,7 +2008,7 @@ def _get_repo_tree(root: Path, max_depth: int = 2) -> Dict[str, Any]:
 
 
 @app.get("/api/system/overview")
-async def system_overview():
+async def system_overview(mlops_email: str = Depends(require_mlops)):
     """Powers the Executive Overview tab — real hardware, real dataset
     stats, real repo tree. Single combined endpoint (not three separate
     calls) since all three panels load together on tab-open — one round
@@ -1967,7 +2026,7 @@ async def system_overview():
 
 
 @app.get("/api/benchmarking/runs/{model_type}")
-async def benchmarking_list_runs(model_type: str, eligible_only: bool = False):
+async def benchmarking_list_runs(model_type: str, eligible_only: bool = False, mlops_email: str = Depends(require_mlops)):
     if model_type not in benchmark_service.SUPPORTED_TYPES:
         return _bad_model_type(model_type)
     try:
@@ -1986,7 +2045,7 @@ async def benchmarking_list_runs(model_type: str, eligible_only: bool = False):
 
 
 @app.get("/api/benchmarking/run/{model_type}/{run_id}")
-async def benchmarking_run_detail(model_type: str, run_id: str):
+async def benchmarking_run_detail(model_type: str, run_id: str, mlops_email: str = Depends(require_mlops)):
     if model_type not in benchmark_service.SUPPORTED_TYPES:
         return _bad_model_type(model_type)
     if not _parse_run_ids(run_id):
@@ -2004,7 +2063,7 @@ async def benchmarking_run_detail(model_type: str, run_id: str):
 
 
 @app.get("/api/benchmarking/compare/{model_type}")
-async def benchmarking_compare(model_type: str, run_ids: str = ""):
+async def benchmarking_compare(model_type: str, run_ids: str = "", mlops_email: str = Depends(require_mlops)):
     if model_type not in benchmark_service.SUPPORTED_TYPES:
         return _bad_model_type(model_type)
 
@@ -2031,7 +2090,7 @@ async def benchmarking_compare(model_type: str, run_ids: str = ""):
 
 
 @app.get("/api/benchmarking/export/{model_type}")
-async def benchmarking_export_csv(model_type: str, run_ids: str = ""):
+async def benchmarking_export_csv(model_type: str, run_ids: str = "", mlops_email: str = Depends(require_mlops)):
     if model_type not in benchmark_service.SUPPORTED_TYPES:
         return _bad_model_type(model_type)
 
@@ -2054,7 +2113,7 @@ async def benchmarking_export_csv(model_type: str, run_ids: str = ""):
 # module rather than inside benchmark_service.py, which is deliberately
 # read-only.
 @app.get("/api/deploy/status")
-async def deploy_status():
+async def deploy_status(mlops_email: str = Depends(require_mlops)):
     """What's actually live right now for STT/LLM/TTS — powers the
     chatbot's real Active Model display, replacing the static label it's
     shown since the very first mockup."""
@@ -2066,7 +2125,7 @@ async def deploy_status():
 
 
 @app.post("/api/deploy/{model_type}")
-async def deploy_model(model_type: str, request: DeployRequest):
+async def deploy_model(model_type: str, request: DeployRequest, mlops_email: str = Depends(require_mlops)):
     """One explicit deploy, one modality, one chosen run — not an automatic
     background process. See deployment_service.py's own header for why
     that's a deliberate choice, not a missing feature."""

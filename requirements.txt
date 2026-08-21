@@ -30,6 +30,11 @@
 fastapi==0.104.1
 uvicorn==0.24.0
 python-multipart==0.0.6
+# werkzeug: was already installed and in real, active use (backend/app.py's
+# generate_password_hash/check_password_hash, OI-14) but absent from this
+# file — same "file behind venv" failure shape as optuna/mlflow/ruamel.yaml
+# above. Version pinned to what was actually confirmed installed (2026-08-21).
+werkzeug==3.1.8
 
 # --- PyTorch / CUDA — NOT INSTALLED FROM THIS FILE -------------------------
 # ⚠️ torch / torchvision / torchaudio are DELIBERATELY NOT PINNED HERE.
