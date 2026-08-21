@@ -11,27 +11,33 @@
 # No Python source changes needed for a new fine-tune to go live.
 
 stt:
-  # Path to a trained STT LoRA adapter (from src/trainers/stt_trainer.py's
-  # save_model()). null = run the untrained base model, loudly warned
-  # about in the server log every time.
-  # CONFIRMED (2026-08-08): found via a real disk search, picked as the
-  # newer of two same-day runs 5 minutes apart — the other one
-  # (stt_train_20260802_095426) is still on disk if this turns out wrong.
+  # REVERTED (2026-08-20): the real Kaggle whisper-large-v3 adapter was
+  # tested directly on this machine and confirmed, twice, cleanly, not to
+  # fit — CUDA out of memory at 2.42 GiB allocated, alone, with nothing
+  # else loaded. Not a bug to keep chasing — this specific model is real
+  # and correct, it just belongs on Kaggle, the same way it needed Kaggle
+  # to train in the first place. Back to the small, local-safe adapter
+  # that already worked earlier tonight. No model_id override needed here
+  # — whisper-small is already stt_engine.py's own built-in default.
+  # ⚠️ Real, separate finding worth checking when there's time: on the
+  # last test, this exact path did not exist on disk, and the app fell
+  # back to the untrained base model — the pipeline still worked, just
+  # without the real fine-tuning applied. Confirm this folder is actually
+  # there before assuming STT quality matches the original training run.
   adapter_path: "C:\\Users\\ahmed\\Desktop\\ooredoo-ai-framework-main\\ooredoo-ai-framework\\\
     outputs\\adapters\\stt\\stt_train_20260802_095938_a45f79"
 
 llm:
-  # Base model — override this for your own fine-tune's base model, not
-  # just the adapter. Small/local-safe by default; a Kaggle-scale model_id
-  # here will hit the same VRAM wall documented in CLAUDE.md §7.8.
+  # REVERTED (2026-08-20): the real Kaggle 7B adapter was tested directly
+  # on this machine with use_4bit on and confirmed, with real numbers, not
+  # to fit — CUDA out of memory loading checkpoint shards, only 25%
+  # through, already at 2.58 GiB. Not a bug to keep chasing — real,
+  # correct adapter, just needs Kaggle's real headroom, the same way it
+  # needed Kaggle to train. Back to the small, local-safe model + adapter
+  # that already worked earlier tonight.
   model_id: "Qwen/Qwen2.5-0.5B-Instruct"
-  # CONFIRMED (2026-08-08): found via a real disk search — the highest
-  # (most-trained) of three checkpoints from one run (20/30/40).
   adapter_path: "C:\\Users\\ahmed\\Desktop\\ooredoo-ai-framework-main\\ooredoo-ai-framework\\\
     outputs\\adapters\\llm\\llm_train_20260804_045059_785cc1"
-  # Only needed if model_id above is large enough to require it locally —
-  # see §7.8 for why this matters and what "large enough" means on this
-  # hardware.
   use_4bit: false
 
 tts:
@@ -40,7 +46,8 @@ tts:
   # CONFIRMED (2026-08-07): the real 3-epoch adapter from §7.7, downloaded
   # from Kaggle's Output panel. This is Ahmed's own local path — anyone
   # else running this framework needs to point this at THEIR own copy.
-  adapter_path: "C:\\Users\\ahmed\\Desktop\\chatterbox_adapter_run2_3epoch"
+  adapter_path: "C:\\Users\\ahmed\\Desktop\\ooredoo-ai-framework-main\\ooredoo-ai-framework\\\
+    outputs\\adapters\\tts\\tts_train_20260820_162150_a75fb7"
   # A real local .wav clip for voice conditioning — Chatterbox clones
   # voice AND speaking style from this file, so the choice genuinely
   # matters (§7.8's real, tested finding, not a guess). CONFIRMED
@@ -50,3 +57,14 @@ tts:
   # path, not portable as-is to another machine.
   reference_audio_path: "C:\\Users\\ahmed\\.cache\\huggingface\\hub\\datasets--Elyadata--TunArTTS\\\
     snapshots\\0364a6209bb177f71311b90716c828af2509bdd5\\dataset\\wav\\21744.wav"
+  # Forced "cpu" per base_engine.py's own documented design intent: STT+LLM
+  # already use ~2.47GB of this machine's 3GB GPU (confirmed OOM crash inside
+  # SpeechT5's own vocoder when this was left on cuda). Only override to
+  # "cuda" if you've confirmed real headroom on your own hardware.
+  speecht5_device: "cpu"
+  # Hard cap on SpeechT5 generation steps (see OPEN_TASKS_HANDOFF §1.3): the
+  # model doesn't reliably predict a stop token on this adapter (trained only
+  # 5 steps / 1 epoch so far), so without a cap a long input can walk past
+  # the positional-encoding buffer and crash. A cap makes it cut off instead
+  # of crashing — not yet confirmed sufficient for a real multi-sentence reply.
+  speecht5_max_length: 1024

@@ -383,11 +383,24 @@ class ChatterboxTrainer(BaseTrainer):
                 f"on? A non-PEFT-wrapped nn.Module has no save_pretrained(). {exc}"
             ) from exc
 
+        # FIXED (OI-46, 2026-08-20): records which TTS architecture this
+        # adapter was actually trained for — the exact matching half of the
+        # fix already applied to speecht5_trainer.py's save_model(). Placed
+        # after save_pretrained() succeeds, not before: a failed save should
+        # never leave behind an architecture.json claiming a real adapter
+        # exists when it doesn't. tts_service/app.py checks this file before
+        # loading, refusing loudly on a confirmed mismatch instead of the
+        # silent "missing adapter keys" warning this bug was found from.
+        import json
+        with open(Path(output_path) / "architecture.json", "w", encoding="utf-8") as f:
+            json.dump({"architecture": "chatterbox"}, f)
+
     def inference(self, input_data):
         raise NotImplementedError(
             "ChatterboxTrainer.inference() — out of scope for this pass (training "
-            "only). Real inference is §5.6's job (src/inference/tts_engine.py, "
-            "not built yet)."
+            "only). Real inference is §5.6's job — now built and confirmed working "
+            "via tts_service/app.py + tts_client.py, not tts_engine.py (that file "
+            "was never needed; see CLAUDE.md §7.16 for why)."
         )
 
     # -- PEFT wiring -------------------------------------------------------------

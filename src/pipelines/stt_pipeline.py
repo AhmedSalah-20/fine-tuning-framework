@@ -1,8 +1,22 @@
 import re
 import hashlib
 import numpy as np
-from datasets import load_dataset, Audio
+# REORDERED (2026-08-15, unconfirmed candidate fix): transformers now
+# imports before datasets. WhisperProcessor's import chain pulls in
+# torchvision (transformers/processing_utils.py -> image_utils.py, generic
+# multimodal-processor plumbing, not Whisper-specific) which does one-time
+# native operator registration (torch.library.register_fake) the instant
+# it's imported. datasets does its own audio/vision backend probing when
+# Audio is touched. Importing datasets first, then transformers, is the
+# best current hypothesis for a real access-violation crash isolated to
+# this exact combination (confirmed: `from transformers import
+# WhisperProcessor` alone is clean; this file's full import chain is not).
+# Reordering costs nothing either way, whether or not it's the actual cause.
+# load_dataset dropped too — never called anywhere in this file; load()
+# uses load_by_source() instead (see the §4.2 comment below), a leftover
+# from before that consolidation existed.
 from transformers import WhisperProcessor
+from datasets import Audio
 from src.base.base_pipeline import BasePipeline
 from src.base.data_sources import load_by_source, resolve_audio_column
 from src.base.text_utils import fix_encoding, find_empty_columns

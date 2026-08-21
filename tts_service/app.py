@@ -90,6 +90,40 @@ def _ensure_loaded():
     # "t3" confirmed as the real attribute name via direct inspection
     # during training (§7.7) — not a guess here.
     if TTS_ADAPTER_PATH and Path(TTS_ADAPTER_PATH).exists():
+        # FIXED (OI-46, 2026-08-20): checks the adapter's own recorded
+        # architecture (written by *_trainer.py's save_model() — see
+        # speecht5_trainer.py, chatterbox_trainer.py) BEFORE loading —
+        # refuses loudly on a CONFIRMED mismatch instead of the silent
+        # "missing adapter keys" warning + untrained-sounding audio this
+        # bug was originally found from. Deliberately does NOT require
+        # the file to exist: older adapters saved before this fix
+        # existed — including the real, hard-won Kaggle Chatterbox
+        # adapter this service actually uses — never wrote one, and
+        # treating "missing" the same as "confirmed wrong" would break
+        # something that already works correctly. Only a real, confirmed
+        # mismatch refuses; an absent record just can't be checked, and
+        # says so instead of guessing either way.
+        arch_file = Path(TTS_ADAPTER_PATH) / "architecture.json"
+        if arch_file.exists():
+            import json
+            with open(arch_file, encoding="utf-8") as f:
+                recorded_arch = json.load(f).get("architecture")
+            if recorded_arch != "chatterbox":
+                raise RuntimeError(
+                    f"Refusing to load {TTS_ADAPTER_PATH!r} — its own recorded "
+                    f"architecture is {recorded_arch!r}, not 'chatterbox'. This "
+                    f"service only serves Chatterbox T3 adapters. Loading it "
+                    f"anyway would silently produce untrained-sounding audio "
+                    f"(OI-46) — deploy a Chatterbox run instead, or point "
+                    f"tts.adapter_path at a real Chatterbox adapter."
+                )
+        else:
+            print(f"⚠️ {TTS_ADAPTER_PATH!r} has no architecture.json — can't "
+                  f"confirm it's actually a Chatterbox adapter (older adapters, "
+                  f"saved before this check existed, won't have one). If audio "
+                  f"sounds untrained after this loads, this is the first thing "
+                  f"to check.", flush=True)
+
         from peft import PeftModel
         print(f"Loading trained TTS adapter from {TTS_ADAPTER_PATH}", flush=True)
         model.t3 = PeftModel.from_pretrained(model.t3, TTS_ADAPTER_PATH)

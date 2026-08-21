@@ -65,6 +65,26 @@ class TTSClient:
 
         return response.content
 
+    def synthesize_wav_bytes(self, text: str) -> bytes:
+        """ADDED (2026-08-20) — the uniform interface
+        src/inference/tts_router.py's registry expects from every TTS
+        engine, regardless of how different they are internally. A thin
+        alias, not a rewrite: synthesize() already returns raw WAV bytes,
+        so there's nothing to change here, just a name every registered
+        engine shares."""
+        return self.synthesize(text)
+
+    def refresh(self, adapter_path, reference_audio_path=None) -> None:
+        """Part of tts_router.py's uniform TTS engine contract — a
+        deliberate no-op here. tts_service (a separate process, its own
+        venv) owns its own adapter/reference-audio state independently,
+        reading configs/inference_config.yaml on its own startup — this
+        client genuinely has nothing to refresh. Exists so the route
+        calling this can call refresh() unconditionally on whatever
+        engine the registry resolved to, without needing to know or care
+        which specific engine it got back."""
+        pass
+
     def health_check(self) -> bool:
         """Cheap way for the main app to check if the TTS service is even
         reachable before attempting a real (slow) synthesis call."""

@@ -259,6 +259,24 @@ class OptunaRunner:
                 target = target.setdefault(part, {})
             target[parts[-1]] = value
 
+        # FIXED (2026-08-18, confirmed via a real 10-trial SpeechT5 sweep):
+        # nothing here ever varied the training seed between trials, so
+        # every trial fell back to speecht5_trainer.py's own (also just
+        # fixed, see that file) default of 42 — meaning identical data
+        # order, identical dropout masks, and identical LoRA A-matrix init
+        # on every single trial, regardless of what this method just
+        # sampled above. Real evidence: 8+ of 10 trials in one real sweep
+        # reported bit-identical eval_loss to the full 16 digits shown,
+        # despite learning_rate spanning ~150x. Deliberately NOT added to
+        # search_space/_suggest() above — a seed isn't a hyperparameter
+        # Optuna should be optimizing for lowest loss (that's a path to
+        # quietly overfitting to one lucky draw), it just needs to vary so
+        # trials are actually independent, comparable evaluations. Tied to
+        # trial.number specifically (not random) so a given trial index is
+        # reproducible across separate sweep runs if this ever needs to be
+        # debugged again.
+        config.setdefault("training", {})["seed"] = 42 + trial.number
+
         return config
 
     # Maps this class's own metric= values (used in the UI dropdown) to the
@@ -308,7 +326,7 @@ class OptunaRunner:
             source_gold_dir=str(source_gold_dir),
             sweep_id=self.sweep_id,
         )
-        set_active_runner(runner)
+        set_active_runner(self.model_type, runner)
         runner.start()
 
         while runner.status not in ("completed", "stopped", "error"):

@@ -6,27 +6,27 @@
                 <span>VRAM (GPU)</span>
                 <i class="fas fa-microchip red-icon"></i>
             </div>
-            <div class="hw-value"><strong>9.2</strong> / 16 GB</div>
-            <div class="progress-bar"><div class="fill red" style="width: 57%;"></div></div>
-            <div class="hw-footer"><span>57% utilized</span> <span class="free-text red-text">7 GB free</span></div>
+            <div class="hw-value" id="ov-vram-value"><strong>—</strong></div>
+            <div class="progress-bar"><div class="fill red" id="ov-vram-fill" style="width: 0%;"></div></div>
+            <div class="hw-footer"><span id="ov-vram-pct">—</span> <span class="free-text red-text" id="ov-vram-free">—</span></div>
         </div>
         <div class="hw-card">
             <div class="hw-header">
                 <span>SYSTEM RAM</span>
                 <i class="fas fa-memory blue-icon"></i>
             </div>
-            <div class="hw-value"><strong>22.8</strong> / 32 GB</div>
-            <div class="progress-bar"><div class="fill blue" style="width: 71%;"></div></div>
-            <div class="hw-footer"><span>71% utilized</span> <span class="free-text blue-text">9 GB free</span></div>
+            <div class="hw-value" id="ov-ram-value"><strong>—</strong></div>
+            <div class="progress-bar"><div class="fill blue" id="ov-ram-fill" style="width: 0%;"></div></div>
+            <div class="hw-footer"><span id="ov-ram-pct">—</span> <span class="free-text blue-text" id="ov-ram-free">—</span></div>
         </div>
         <div class="hw-card">
             <div class="hw-header">
                 <span>STORAGE NVME</span>
                 <i class="fas fa-hdd purple-icon"></i>
             </div>
-            <div class="hw-value"><strong>148</strong> / 512 GB</div>
-            <div class="progress-bar"><div class="fill purple" style="width: 29%;"></div></div>
-            <div class="hw-footer"><span>29% utilized</span> <span class="free-text purple-text">364 GB free</span></div>
+            <div class="hw-value" id="ov-disk-value"><strong>—</strong></div>
+            <div class="progress-bar"><div class="fill purple" id="ov-disk-fill" style="width: 0%;"></div></div>
+            <div class="hw-footer"><span id="ov-disk-pct">—</span> <span class="free-text purple-text" id="ov-disk-free">—</span></div>
         </div>
     </div>
 
@@ -35,44 +35,30 @@
         <div class="card">
             <div class="card-header-flex">
                 <h3><i class="fas fa-database red-text"></i> Dataset Health Overview</h3>
-                <span class="badge green-badge">Validated</span>
+                <span class="badge green-badge">Live</span>
             </div>
-            <div class="dataset-stats-grid">
-                <div class="stat-box"><p>TOTAL ROWS</p><h4>25,460</h4></div>
-                <div class="stat-box"><p>UNIQUE INTENTS</p><h4>142</h4></div>
-                <div class="stat-box"><p>AVG TOKEN LENGTH</p><h4>184</h4></div>
-                <div class="stat-box"><p>LANGUAGES</p><h4>AR · DA · FR</h4></div>
-            </div>
-            <div class="split-section">
-                <p>Train / Test Split <span>90% / 10%</span></p>
-                <div class="progress-bar"><div class="fill red" style="width: 90%;"></div></div>
+            <!-- CHANGED (2026-08-20): the original mock assumed ONE dataset
+                 with a made-up "unique intents" metric that doesn't map to
+                 this project (not an intent classifier). This project has
+                 THREE separate Gold datasets, one per modality — shown as
+                 three real, small rows instead of forcing one fake
+                 aggregate. Populated by loadSystemOverview() in script.js. -->
+            <div id="ov-dataset-list" class="dataset-stats-grid">
+                <div class="stat-box"><p>LOADING</p><h4>…</h4></div>
             </div>
         </div>
 
         <div class="card repo-card">
             <div class="card-header-flex">
                 <h3><i class="far fa-folder-open red-text"></i> Repository Architecture</h3>
-                <span class="badge blue-badge">6 modules</span>
+                <span class="badge blue-badge" id="ov-repo-badge">…</span>
             </div>
-            <div class="tree-view">
-                <ul>
-                    <li><i class="fas fa-chevron-down"></i> <i class="far fa-folder"></i> ooredoo-ai-framework/
-                        <ul>
-                            <li><i class="far fa-folder-open"></i> configs/
-                                <ul>
-                                    <li><i class="far fa-file-code"></i> lora_config.json</li>
-                                    <li><i class="far fa-file-alt"></i> training_args.yaml</li>
-                                </ul>
-                            </li>
-                            <li><i class="far fa-folder-open"></i> src/
-                                <ul>
-                                    <li><i class="fab fa-python"></i> data_pipeline.py</li>
-                                    <li><i class="fab fa-python"></i> trainer.py</li>
-                                </ul>
-                            </li>
-                        </ul>
-                    </li>
-                </ul>
+            <!-- Real, live directory walk from GET /api/system/overview —
+                 replaces the mock's hardcoded tree, which named files that
+                 don't exist (data_pipeline.py, trainer.py,
+                 training_args.yaml). Rendered by renderRepoTree() below. -->
+            <div class="tree-view" id="ov-repo-tree">
+                <ul><li><i class="fas fa-spinner fa-spin"></i> Loading…</li></ul>
             </div>
         </div>
     </div>

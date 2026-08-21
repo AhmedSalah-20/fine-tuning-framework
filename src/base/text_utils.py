@@ -105,3 +105,24 @@ def find_empty_columns(dataset, protected_columns=()):
         if all(_is_empty_value(v) for v in values):
             empty_cols.append(col)
     return empty_cols
+
+
+def extend_tokenizer_for_arabic(tokenizer):
+    """
+    Ajoute le bloc Unicode arabe (0x0600-0x06FF, 256 points de code) au
+    vocabulaire d'un tokenizer. DOIT être appelée avec exactement la même
+    entrée, dans le même ordre, partout où un tokenizer SpeechT5 est
+    construit — les input_ids du Gold layer (tts_pipeline.py::
+    _gold_speecht5) et la matrice d'embedding redimensionnée du trainer
+    (speecht5_trainer.py::load_model) doivent s'accorder sur les mêmes ids
+    pour les mêmes caractères, sinon l'entraînement se corrompt en silence
+    au lieu de planter. Extraite ici pour que cette garantie soit
+    structurelle (une seule fonction, un seul endroit à changer) plutôt que
+    deux copies qu'il faut se rappeler de garder synchronisées (§9).
+
+    Retourne le nombre de tokens réellement ajoutés (0 si déjà présents —
+    tokenizer.add_tokens() est un no-op sur des tokens déjà dans le
+    vocabulaire).
+    """
+    arabic_chars = [chr(c) for c in range(0x0600, 0x0700)]
+    return tokenizer.add_tokens(arabic_chars)

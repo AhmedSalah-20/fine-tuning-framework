@@ -1,0 +1,212 @@
+# ============================================================================
+# Ooredoo AI Framework — Python dependencies (MAIN venv)
+# Last verified working: 2026-08-19 (SpeechT5 + Chatterbox both reached full
+# local parity — single launch, Grid Search, Optuna; Voice Chatbot §5.6
+# confirmed genuinely complete end to end. See CLAUDE.md §7.14–§7.16.)
+# Python 3.11.9 / Windows / NVIDIA GTX 1050 (Pascal, cc 6.1) / CUDA 12.1
+#
+# ⚠️ ALWAYS activate the venv before installing:  .\venv\Scripts\Activate.ps1
+#    Your prompt must show (venv). Installing without it goes to the system
+#    Python and silently does nothing for this project — cost a 2.4 GB
+#    download on 2026-08-03 before it was noticed.
+#
+# ⚠️ ALWAYS stop uvicorn (Ctrl+C) before installing. A running server holds
+#    DLLs open; pip then fails mid-uninstall and leaves a half-broken venv.
+#
+# ⚠️ This file itself had drifted from the real, working venv — confirmed
+# 2026-08-19: a real `pip show` on the actual machine found `optuna`,
+# `mlflow`, and `ruamel.yaml` all already correctly installed and in real,
+# active use (`optuna_runner.py`, `mlflow_callback.py`,
+# `deployment_service.py`'s direct `ruamel.yaml` import) but **absent from
+# this file entirely** — someone had installed them by hand at some point
+# and this file was never updated to match. Same failure shape as every
+# other "config says X, venv actually has Y" incident already documented
+# below, just caught from the opposite direction this time (file behind
+# venv, not venv behind file). All three added below with their real,
+# confirmed-installed versions.
+# ============================================================================
+
+# --- Web layer -------------------------------------------------------------
+fastapi==0.104.1
+uvicorn==0.24.0
+python-multipart==0.0.6
+
+# --- PyTorch / CUDA — NOT INSTALLED FROM THIS FILE -------------------------
+# ⚠️ torch / torchvision / torchaudio are DELIBERATELY NOT PINNED HERE.
+#
+# The CUDA (GPU) builds come from PyTorch's OWN index, not PyPI. This file
+# previously pinned torch==2.13.0 / torchvision==0.28.0 / torchaudio==2.11.0,
+# which were never what was actually installed. Running
+# `pip install -r requirements.txt` therefore tried to REPLACE the working
+# GPU build (2.5.1+cu121) with a CPU-only PyPI build. It half-succeeded before
+# an OSError stopped it, leaving the venv on torch 2.12.1+cpu with CUDA
+# unavailable and torchaudio broken. Full manual repair was required.
+#
+# INSTALL THE GPU STACK SEPARATELY, with its own index URL:
+#
+#   pip install torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 \
+#       --index-url https://download.pytorch.org/whl/cu121
+#
+# CUDA 12.1 specifically — NOT 13.x, which drops Pascal (GTX 1050) support.
+# Verify after installing:
+#   python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+#   -> must print: 2.5.1+cu121 True
+#
+# ⚠️ UPDATED (2026-08-19): the "how does the main app invoke TTS without
+# installing it here" question below is now resolved — a real subprocess
+# bridge exists (TrainingRunner._run_chatterbox_via_subprocess(), spawning
+# venv-chatterbox's own python.exe running src/trainers/chatterbox_sweep.py).
+# Confirmed live through the web UI. This does NOT change the answer for
+# THIS file, though: chatterbox-tts still must never be installed in the
+# main venv — the bridge works precisely because it launches a fully
+# separate process with its own interpreter, not because the version
+# conflict went away.
+#
+# chatterbox-tts (§5.6 TTS engine) does NOT belong in this venv or this
+# file. It needs torch>=2.6.0, which directly conflicts with the 2.5.1 pin
+# above — the exact same conflict that already forced venv-chatterbox to
+# exist as a separate environment for TRAINING (§10 P5.0). That conflict
+# doesn't go away for INFERENCE just because it's a different task —
+# installing chatterbox-tts here would risk the same kind of half-broken
+# venv described in the torch note above. Do not add chatterbox-tts to
+# this file, ever — it belongs only in venv-chatterbox's own requirements
+# (see that file).
+
+# --- HuggingFace stack -----------------------------------------------------
+# ⚠️ PINNED AS A MATCHED SET — do not bump one without the others.
+# Found the hard way on 2026-08-03: the venv still held the Nov-2023 install
+# (transformers 4.35.2, trl 0.7.4) even though this file already said 4.44.2 /
+# 0.9.6 — nobody had ever run `pip install -r requirements.txt`. The first
+# Qwen2.5 load produced three cascading crashes, one per stale package:
+#   KeyError: 'qwen2'                     -> transformers < 4.37 (no Qwen2)
+#   ImportError: top_k_top_p_filtering    -> trl too old for transformers 4.44
+#   ImportError: is_mlu_available         -> accelerate too old for 4.44
+# accelerate and peft were ALSO wrong in this file (0.24.0 / 0.7.0).
+# All four below verified together via pip show after a single install.
+#
+# Upgrade notes for later:
+#   - Qwen3 needs transformers >= 4.51 (not yet attempted).
+#   - trl >= 0.11 moves dataset_text_field into SFTConfig; llm_trainer.py
+#     passes it directly, so that upgrade needs a code change too.
+transformers==4.44.2
+accelerate==0.32.1
+peft==0.12.0
+trl==0.9.6
+rich==13.7.1
+bitsandbytes==0.50.0
+
+# ⚠️ CHANGED (2026-08-07): datasets bumped from 2.14.5 — a real crash, not a
+# preemptive bump. `from huggingface_hub import ... HfFolder` inside
+# datasets/arrow_dataset.py failed with `ImportError: cannot import name
+# 'HfFolder' from 'huggingface_hub'` — HfFolder was removed in a newer
+# huggingface_hub release than 2.14.5's datasets expects. This is the SAME
+# "config says X, venv actually has Y" failure mode as the transformers
+# story above, just a different package pair. Fix applied: `pip install
+# --upgrade datasets`, confirmed working. Exact resolved version wasn't
+# captured at the time — run `pip show datasets` and replace the floor
+# below with the real number for a tight pin, same rigor as the block above.
+# 2.19.0 given as a reasoned floor (roughly when datasets moved off
+# HfFolder), not a confirmed exact match.
+datasets>=2.19.0
+
+# ⚠️ NEW (2026-08-07): huggingface_hub was never explicitly pinned here —
+# only ever installed transitively via datasets/transformers. Given it's
+# the actual package that broke the pin above, it's worth a real, explicit
+# floor rather than leaving it to whatever transitive resolution happens to
+# land on next time. Tighten to an exact version via `pip show
+# huggingface_hub` once confirmed, same as datasets above.
+huggingface_hub>=0.24.0
+
+# ⚠️ NEW (2026-08-19, OI-39): safetensors and speechbrain were both fixed
+# *in the running venv* during the 2026-08-17 SpeechT5 session but never
+# written into this file — the exact same failure shape as the
+# huggingface_hub/datasets incident above, caught a second time.
+#
+# safetensors had silently drifted to 0.8.0 — six months past
+# transformers==4.44.2's own release, satisfying its loose >=0.4.1 floor on
+# paper without ever having been tested together. 0.4.5 is the version
+# actually contemporaneous with 4.44.2, confirmed working together.
+safetensors==0.4.5
+#
+# speechbrain is a real, direct dependency — src/pipelines/tts_pipeline.py's
+# _gold_speecht5() imports it directly for x-vector speaker-embedding
+# extraction (speechbrain/spkrec-xvect-voxceleb). 1.1.0 confirmed working;
+# note its namespace changed from speechbrain.pretrained to
+# speechbrain.inference.classifiers in this version family — if upgrading,
+# check that path still resolves before assuming a version bump is safe.
+speechbrain==1.1.0
+
+# ⚠️ NEW (2026-08-07): accelerate above is very likely CORRECTLY pinned at
+# 0.32.1 — but a real, observed side effect tonight: after the `datasets`
+# upgrade above, `pip install accelerate` was needed again because it had
+# been silently removed. pip's resolver can drop a loosely-required package
+# while satisfying a different upgrade — this is exactly that, not a wrong
+# version number. After applying this file, explicitly verify accelerate is
+# actually present: `pip show accelerate` should print 0.32.1. If it
+# doesn't, `pip install accelerate==0.32.1` again, don't assume the pin
+# alone guarantees it survived the last install.
+
+# --- Data / numerics -------------------------------------------------------
+numpy==1.26.4
+pandas==2.2.2
+pyarrow==14.0.2
+PyYAML==6.0.1
+
+# --- Audio (STT / TTS pipelines) -------------------------------------------
+librosa==0.10.0
+soundfile==0.12.1
+# ⚠️ NEW (2026-08-07): soundfile alone can't decode the WebM/Opus a
+# browser's MediaRecorder actually produces (§5.6's STT endpoint reads mic
+# recordings) — confirmed via a real UserWarning in production logs:
+# "PySoundFile failed. Trying audioread instead." librosa's own audioread
+# fallback handles it, but audioread's WebM support depends on ffmpeg being
+# present as a SYSTEM binary — not a pip package, can't be listed here.
+# Verify with `ffmpeg -version` in a terminal; install separately
+# (ffmpeg.org, or a package manager) if missing. Also: that same warning
+# line includes a FutureWarning that librosa's underlying
+# __audioread_load path is deprecated as of librosa 0.10.0 and will be
+# removed in librosa 1.0 — harmless today, a real future upgrade to track,
+# not an action item right now.
+
+# --- Text utilities --------------------------------------------------------
+ftfy==6.3.1
+
+# --- Metrics (WER / CER for STT benchmarking) ------------------------------
+evaluate==0.4.1
+jiwer==3.0.3
+
+# --- Build tooling ---------------------------------------------------------
+setuptools<82
+
+# --- Phase 6: experiment tracking, hyperparameter search, config I/O -------
+# ⚠️ NEW (2026-08-19): all three below were completely absent from this
+# file despite being real, actively-used dependencies for weeks — confirmed
+# already correctly installed in the real working venv via a direct
+# `pip show`, at the exact versions pinned here. This file had simply never
+# been updated to match after they were first added by hand.
+#
+# optuna_runner.py — real hyperparameter sweeps (LLM/STT/TTS all proven,
+# see CLAUDE.md §7.9, §7.14). 3.6.1 confirmed installed and working.
+optuna==3.6.1
+#
+# mlflow_callback.py — real experiment tracking, proven via a live 10-trial
+# sweep (§7.9). 2.13.2 confirmed installed and working.
+mlflow==2.13.2
+#
+# deployment_service.py imports this DIRECTLY (`from ruamel.yaml import
+# YAML`) — chosen specifically over plain PyYAML because it preserves
+# inference_config.yaml's comments on write; confirmed PyYAML would strip
+# them (§7.9). 0.18.6 confirmed installed and working — note it was also
+# pulled in transitively via speechbrain's own HyperPyYAML dependency, so
+# it was present even before being used directly; pinning it explicitly
+# here means that stays true regardless of what speechbrain's own
+# dependency chain does later.
+ruamel.yaml==0.18.6
+
+# ============================================================================
+# Optional but worth setting: HF_TOKEN environment variable. Every model
+# load tonight (Whisper, both Qwen variants) printed "You are sending
+# unauthenticated requests to the HF Hub" — not an error, just slower
+# downloads and lower rate limits. Not a pip dependency, no action required,
+# just worth knowing exists if downloads ever feel unusually slow.
+# ============================================================================

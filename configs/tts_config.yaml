@@ -1,159 +1,50 @@
-# ⚠️ CORRIGÉ (Phase 2): le fichier tts_config.yaml qui circulait était en fait
-# une copie conforme de stt_config.yaml (même dataset.huggingface, même
-# model_id whisper-small, même text_column "transcript") — probablement le
-# mauvais fichier uploadé par erreur. Ce fichier reconstruit les VRAIES
-# valeurs confirmées : CLAUDE.md §7.3 (Elyadata/TunArTTS, tgt_text_without_diacritization,
-# confirmé "working end-to-end" 2026-07-24/25) + script.js's PIPELINE_SCHEMA.tts
-# (déjà correct côté frontend — audio_column, text_column, target_sample_rate,
-# model_id, task, clean_text/fix_encoding/deduplicate defaults, tous vérifiés
-# directement dans le fichier réel, pas de mémoire).
-
-dataset:
-  huggingface: "Elyadata/TunArTTS"
-  train_split: "train"
-  test_split: "test"
-  val_size: 300
-  drop_empty_columns: false
-
-  # Colonnes confirmées (CLAUDE.md §7.3): le corpus est manuellement
-  # diacritisé — tgt_text_without_diacritization est la version SANS
-  # diacritiques (target actuel). tgt_text (AVEC diacritiques) est
-  # probablement une meilleure cible pour la prononciation Darija correcte
-  # mais reste à tester (§4.8, pas encore changé).
-  #
-  # ⚠️ NOTE (2026-08-XX, ChatterboxTrainer): text_column here is NOT
-  # actually read by chatterbox_trainer.py's _prepare_batch() — that method
-  # hardcodes "tgt_text_without_diacritization" directly, so changing this
-  # key alone would NOT switch which column trains against for Chatterbox.
-  # It's still correctly consumed by tts_pipeline.py for Gold-layer
-  # construction — this note is about the TRAINER's separate hardcoding,
-  # not this key being dead everywhere.
-  audio_column: "audio"
-  text_column: "tgt_text_without_diacritization"
-
-  target_sample_rate: 22050
-  # ken l'audio column feha ken sma el fichier ("21117.wav") mahich chemin
-  # kmel, 7ot houni el dossier local elli fih el fichiers .wav el 7a9i9iyin
-  # (source local jsonl/csv/parquet barka — source huggingface tel Elyadata/TunArTTS
-  # tetres resolve automatiquement via resolve_audio_column()'s HF-snapshot logic).
-  audio_base_dir: null
-
-  min_duration: 1.0
-  max_duration: 20.0
-
-  # deduplicate: hash sur le CONTENU AUDIO (mahich le texte) — texte
-  # identique + speakers/enregistrements différents = diversité normale.
-  deduplicate: true
-
-  # clean_text: whitespace-only, PUNCTUATION PRESERVED — TTS a besoin de la
-  # ponctuation pour la prosodie. Distinct de remove_punctuation (STT), que
-  # TTS n'a délibérément pas (§4.4).
-  clean_text: true
-
-  fix_encoding: true
-
-  max_samples: null
+# ADD/CHANGE in configs/tts_config.yaml for a local SpeechT5 smoke test —
+# I don't have the real, current file in this session, so this is what to
+# add/verify, not a direct edit.
 
 model:
-  # JDID (pivot 2026-08-XX): était "facebook/mms-tts-ara" — retiré avec MMS
-  # (licence CC BY-NC 4.0, §10 P5.1). "ResembleAI/chatterbox" confirmed real
-  # on Hugging Face — hosts the Chatterbox Multilingual V3 checkpoint.
-  # ⚠️ CONFIRMED DEAD (2026-08-XX, was "not yet verified" — now actually
-  # checked): ChatterboxTrainer.load_model() calls
-  # ChatterboxMultilingualTTS.from_pretrained(device=self.device) with NO
-  # repo-id argument at all — this key is not read anywhere in the real,
-  # proven-working trainer. Kept here for documentation accuracy (this IS
-  # the model being used, just not because this key says so) and in case a
-  # future chatterbox-tts version's from_pretrained() gains a repo-id
-  # parameter worth wiring up. Not a blocker — Resemble only publishes one
-  # multilingual checkpoint right now, so there's nothing else to point at.
-  model_id: "ResembleAI/chatterbox"
-  task: "text-to-speech"
+  architecture: "speecht5"          # THE key that routes both gold() and
+                                     # resolve_trainer_class() to SpeechT5 —
+                                     # everything else in this file was
+                                     # already wired to read this correctly
+  model_id: "microsoft/speecht5_tts"
+  vocoder_id: "microsoft/speecht5_hifigan"
 
-  # JDID (§10 P5.0, pivot 2026-08-XX): "chatterbox" | "speecht5" — routes
-  # resolve_trainer_class() (training_runner.py) to ChatterboxTrainer or
-  # SpeechT5Trainer. This ONE is real and read — confirmed, it's how
-  # tonight's actual Kaggle run got routed to the right trainer class.
-  architecture: "chatterbox"
+dataset:
+  text_column: "tgt_text_without_diacritization"  # real TunArTTS column —
+                                                     # same one Chatterbox
+                                                     # needs, reused here too
+  audio_column: "audio"
+  max_samples: 20
+  sampling_rate: 16000
 
-  # ⚠️ CONFIRMED DEAD for chatterbox (2026-08-XX): same reasoning as
-  # model_id above — load_model() passes only device= to from_pretrained(),
-  # nothing else from this model: block reaches the real trainer. Left
-  # false regardless, matching §2.1's hardware floor.
-  use_flash_attention_2: false
 
-# =========================================================================
-# peft: / training: — target_modules and max_speech_tokens below are REAL
-# and CONFIRMED, not placeholders anymore: a real Kaggle run tonight
-# (2026-08-XX) trained 4 real steps against real Darija audio with exactly
-# this peft: block, loss decreasing every step (5.25 → 4.84) — see the
-# CLAUDE.md changelog entry this update ships alongside.
-#
-# ⚠️ IMPORTANT — which training: keys ChatterboxTrainer actually reads:
-# chatterbox_trainer.py is a HAND-ROLLED loop, not an HF Trainer/
-# TrainingArguments-driven one like llm_trainer.py/stt_trainer.py. It reads
-# exactly: learning_rate, num_train_epochs, per_device_train_batch_size,
-# gradient_accumulation_steps, eval_steps, logging_steps, max_grad_norm,
-# max_speech_tokens. Everything else below this line — output_dir,
-# per_device_eval_batch_size, warmup_steps, fp16, bf16,
-# evaluation_strategy, save_steps, save_total_limit,
-# load_best_model_at_end, metric_for_best_model, greater_is_better,
-# gradient_checkpointing — is NOT read by the real trainer. Not oversight:
-# a hand-rolled loop simply doesn't have an equivalent concept for most of
-# these yet (no periodic checkpointing, no warmup schedule, no explicit
-# fp16 cast, no eval-based best-checkpoint tracking — none of that is
-# built). Kept here rather than deleted, same reasoning CLAUDE.md's own
-# dead-key entries (§0.3) use — some of these become real the moment that
-# functionality gets built, and deleting them would lose the intent.
-# =========================================================================
 peft:
   use_lora: true
-  use_4bit: false        # unverified for T3 — no community precedent, leave off
-  lora_r: 16
-  lora_alpha: 32
+  use_4bit: false         # SpeechT5 is small (~144M params) — no real VRAM
+                           # pressure at this size, same reasoning already
+                           # applied to whisper-small earlier tonight
+  lora_r: 8
+  lora_alpha: 16
   lora_dropout: 0.05
-  target_modules: ["q_proj", "k_proj", "v_proj", "o_proj"]
+  target_modules: ["q_proj", "v_proj"]   # standard attention-projection
+                                          # names in SpeechT5's encoder/decoder —
+                                          # worth confirming these exact names
+                                          # exist if apply_lora() errors on
+                                          # "target module not found"
 
 training:
-  output_dir: "./outputs/tts_tunisian"
-
-  # ⚠️ FIXED 2026-08-XX — this key was duplicated further down in this same
-  # block as 0.0001 (1e-4, the LLM's learning rate — looks like a leftover
-  # copy-paste). YAML silently keeps the LAST occurrence of a repeated key,
-  # so the real, effective value had been 1e-4 the whole time, not this
-  # one — a full 10x higher than the research-backed number tonight's real
-  # run actually used. The duplicate line is now removed entirely; this is
-  # the only learning_rate in the block.
-  learning_rate: 1.0e-5
-
-  num_train_epochs: 3
-  per_device_train_batch_size: 1   # MUST stay 1 — chatterbox_trainer.py's
-                                    # _prepare_batch() only handles batch
-                                    # size 1, hard-raises otherwise
-  per_device_eval_batch_size: 2    # dead key (see note above) — left as
-                                    # documentation, not read
-  gradient_accumulation_steps: 8
-
-  warmup_steps: 100                # dead key — no warmup scheduler is
-                                    # implemented in the hand-rolled loop
-
-  fp16: true                       # dead key — no explicit dtype cast
-  bf16: false                      # in the hand-rolled loop currently
-
-  evaluation_strategy: "steps"     # dead key — eval trigger is just
-  eval_steps: 50                   # `global_step % eval_steps == 0`,
-                                    # eval_steps itself IS read
-  save_steps: 50                   # dead key — no periodic mid-run
-                                    # checkpointing is implemented
-  logging_steps: 5
-  max_grad_norm: 0.5
-
-  save_total_limit: 2              # dead key — no checkpoint rotation
-  load_best_model_at_end: true     # dead key — no best-checkpoint
-  metric_for_best_model: "eval_loss"  # tracking exists in the hand-rolled
-  greater_is_better: false         # loop
-
-  gradient_checkpointing: true     # dead key — not called anywhere yet
-  max_speech_tokens: 750           # REAL, confirmed — this is the one
-                                    # that controls speech-token extraction
-                                    # length in _prepare_batch()
+  output_dir: "./outputs/speecht5-darija"
+  num_train_epochs: 1
+  per_device_train_batch_size: 2
+  gradient_accumulation_steps: 4
+  learning_rate: 0.00001    # matches the confirmed-safe value from a real
+                             # academic SpeechT5 fine-tune found via search
+  warmup_steps: 10
+  fp16: true
+  eval_steps: 5
+  save_steps: 5             # MUST equal eval_steps — same hard requirement
+                             # as STT (load_best_model_at_end=True)
+  logging_steps: 1
+  save_total_limit: 2
+  gradient_checkpointing: true

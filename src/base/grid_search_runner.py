@@ -194,7 +194,7 @@ class GridSearchRunner:
         _run() plus bas. Les deux comportements sont intentionnels, pas un
         oubli l'un de l'autre."""
         self.stop_event.set()
-        active = get_active_runner()
+        active = get_active_runner(self.model_type)
         if active is not None and active.run_id == self.current_training_run_id and active.is_running():
             active.stop()
 
@@ -271,11 +271,11 @@ class GridSearchRunner:
                     source_gold_dir=self.source_gold_dir,
                     sweep_id=self.sweep_id,
                 )
-                set_active_runner(runner)
+                set_active_runner(self.model_type, runner)
                 try:
                     runner.start()
                 except Exception as exc:
-                    set_active_runner(None)
+                    set_active_runner(self.model_type, None)
                     self.cell_results.append({
                         "index": i, "training_run_id": training_run_id,
                         "status": "launch_error", "error": str(exc),
@@ -291,6 +291,23 @@ class GridSearchRunner:
                 self.cell_results.append({
                     "index": i, "training_run_id": training_run_id, "status": runner.status,
                 })
+
+                # REMOVED (2026-08-18): this used to carry its own
+                # del/gc.collect()/empty_cache() here, added while chasing a
+                # real OOM (SpeechT5 Grid Search: 3 cells fine, cell 4+
+                # OOM'd every time). Confirmed via real measurements that
+                # fix had zero effect — the actual leak was
+                # accelerate.state.AcceleratorState/PartialState being
+                # real process-wide singletons never reset between
+                # sequential Trainer constructions, holding a live
+                # reference to each cell's model long after this file's own
+                # `runner` went out of scope. The real fix now lives in
+                # TrainingRunner._release_gpu() (called from its own
+                # finally:, already runs after every cell here) — see that
+                # method's docstring for the full mechanism. Confirmed
+                # clean with real numbers: allocated memory identical
+                # (0.017 GB) after all 4 cells of the sweep that used to
+                # fail at cell 4 every time. Nothing to duplicate here.
 
                 if self.stop_event.is_set():
                     self.status = STATUS_STOPPED
@@ -320,28 +337,32 @@ class GridSearchRunner:
 # TOUS LES DEUX ce singleton avant de démarrer quoi que ce soit — c'est ce qui
 # empêche la fenêtre de course décrite dans app_grid_search_routes.py.
 
-_ACTIVE_SWEEP: Optional[GridSearchRunner] = None
-_SWEEP_LOCK = threading.Lock()
+# CHANGED (OI-11 fix): was "au plus UN sweep ET UN training normal en vie à
+# la fois, TOUS TYPES CONFONDUS" — a Grid Search sweep for ANY model_type
+# blocked a single run for ANY OTHER model_type too, not just the same one.
+# Now delegates to the SAME shared registry training_runner.py's
+# get_active_runner()/set_active_runner() use — an LLM sweep and an LLM
+# single run still correctly block each other (they compete for the same
+# GPU), but an LLM sweep and an STT single run no longer do.
+
+from src.base import active_work_registry
 
 
-def get_active_sweep() -> Optional[GridSearchRunner]:
-    with _SWEEP_LOCK:
-        return _ACTIVE_SWEEP
+def get_active_sweep(model_type: str) -> Optional[GridSearchRunner]:
+    return active_work_registry.get_active("sweep", model_type)
 
 
-def set_active_sweep(sweep: Optional[GridSearchRunner]) -> Optional[GridSearchRunner]:
-    global _ACTIVE_SWEEP
-    with _SWEEP_LOCK:
-        _ACTIVE_SWEEP = sweep
-        return _ACTIVE_SWEEP
+def set_active_sweep(model_type: str, sweep: Optional[GridSearchRunner]) -> Optional[GridSearchRunner]:
+    return active_work_registry.set_active("sweep", model_type, sweep)
 
 
-def sweep_is_active() -> bool:
+def sweep_is_active(model_type: str) -> bool:
     """True si un sweep existe ET n'a pas fini son thread — utilisé par
-    app.py pour rejeter un lancement normal concurrent (voir la fenêtre de
-    course documentée dans app_grid_search_routes.py)."""
-    sweep = get_active_sweep()
-    return sweep is not None and sweep.is_running()
+    app.py pour rejeter un lancement normal concurrent POUR CE model_type
+    (voir la fenêtre de course documentée dans app_grid_search_routes.py —
+    toujours réelle pour le même model_type, plus pour des types différents)."""
+    sweep = get_active_sweep(model_type)
+    return active_work_registry.is_running(sweep)
 
 
 def validate_cell_count(total: int) -> Optional[str]:

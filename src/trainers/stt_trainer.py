@@ -55,7 +55,7 @@ from transformers import (
     Seq2SeqTrainingArguments,
 )
 
-import evaluate
+import jiwer
 
 
 # =============================================================================
@@ -138,7 +138,14 @@ class STTTrainer(BaseTrainer):
     # une carte 3 Go que sur une carte avec de la marge.
     # ===================================
     def _setup_environment(self):
-        os.environ["CUDA_VISIBLE_DEVICES"] = "0"
+        # CHANGED (2026-08-11): CUDA_VISIBLE_DEVICES="0" only forced when NOT
+        # using a distributed strategy — same fix, same reasoning as
+        # llm_trainer.py's _setup_environment(). Left unconditional, this
+        # would silently restrict DeepSpeed/FSDP to 1 GPU even on real
+        # multi-GPU hardware, defeating the entire point of enabling them.
+        distributed_cfg = self.config.get("distributed") or {}
+        if not distributed_cfg.get("strategy"):
+            os.environ["CUDA_VISIBLE_DEVICES"] = "0"
         os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
         torch.cuda.empty_cache()
         print(f"✅ GPU: {torch.cuda.get_device_name(0) if self.device == 'cuda' else 'CPU'}")
@@ -172,6 +179,23 @@ class STTTrainer(BaseTrainer):
             **from_pretrained_kwargs,
         )
 
+        # FIXED (2026-08-12) — real gap found reading a completed Kaggle
+        # run's own eval warnings, not guessed: "Transcription using a
+        # multilingual Whisper will default to language detection... instead
+        # of translation to English." The processor below already gets the
+        # right language/task from config — but that only controls decoding,
+        # not what .generate() itself does during Seq2SeqTrainer's own eval
+        # loop. Without this, eval generation auto-detects language per
+        # clip — for Tunisian Darija specifically (a dialect, not standard
+        # Arabic), a misdetected clip comes back in the wrong language
+        # entirely, not just slightly wrong, which inflates WER far more
+        # than a genuine transcription error would. Matches the same
+        # forcing STTEngine.transcribe() already does correctly for real
+        # chatbot inference — this was the one place it was missing.
+        self.model.generation_config.language = model_cfg.get("language")
+        self.model.generation_config.task = model_cfg.get("task")
+        self.model.generation_config.forced_decoder_ids = None
+
         self.processor = WhisperProcessor.from_pretrained(
             model_cfg["model_id"],
             language=model_cfg.get("language"),
@@ -191,14 +215,43 @@ class STTTrainer(BaseTrainer):
     # Metrics — unchanged
     # ===================================
     def compute_metrics(self, pred):
-        wer_metric = evaluate.load("wer")
+        # FIXED (2026-08-11) — real Kaggle crash at step 500:
+        # AttributeError: 'DownloadConfig' object has no attribute
+        # 'use_auth_token'. evaluate.load("wer") tries to download the
+        # metric's loading script via huggingface_hub's cached_path(),
+        # which internally references DownloadConfig.use_auth_token — a
+        # parameter the pinned evaluate==0.4.1 expects, but Kaggle's own
+        # newer, unpinned huggingface_hub already renamed to `token`. Same
+        # underlying pattern as the evaluation_strategy and tokenizer
+        # crashes before this one. evaluate's "wer" metric is itself just a
+        # thin wrapper around jiwer — already a pinned dependency — so
+        # calling it directly gives the identical result with no network
+        # download and no cross-package version dependency at all, not
+        # just a version-pin workaround for yet another package.
         predictions = pred.predictions
         labels = pred.label_ids
+
+        # FIXED (2026-08-11) — real Kaggle crash at step 500 of a later run:
+        # OverflowError: out of range integral type conversion attempted.
+        # labels still has -100 at every padded position — the standard
+        # loss-ignore sentinel DataCollatorSpeechSeq2SeqWithPadding sets
+        # above — but -100 isn't a real token id. The underlying Rust
+        # tokenizer overflows trying to convert it to an unsigned integer
+        # internally. Never hit locally: every earlier test used batches
+        # too small/homogeneous to ever need padding in an eval batch: the
+        # real, diverse full dataset guarantees different-length
+        # transcripts, guaranteeing -100 shows up. Standard fix, same
+        # source the data collator above already cites (HF's official
+        # Whisper fine-tuning blog): replace -100 back with the real pad
+        # token before decoding — -100 was only ever meant for the loss
+        # function, never for decoding.
+        import numpy as np
+        labels = np.where(labels != -100, labels, self.processor.tokenizer.pad_token_id)
 
         decoded_preds = self.processor.batch_decode(predictions, skip_special_tokens=True)
         decoded_labels = self.processor.batch_decode(labels, skip_special_tokens=True)
 
-        wer = wer_metric.compute(predictions=decoded_preds, references=decoded_labels)
+        wer = jiwer.wer(decoded_labels, decoded_preds)
         return {"wer": wer}
 
     # ===================================
@@ -214,7 +267,12 @@ class STTTrainer(BaseTrainer):
 
         args = Seq2SeqTrainingArguments(
             output_dir=train_cfg["output_dir"],
-            num_train_epochs=train_cfg["num_train_epochs"],
+            # FIXED (2026-08-12) — proactive: llm_trainer.py hit this exact
+            # gap for real (KeyError: 'num_train_epochs') the moment a
+            # caller tried to use max_steps instead of epochs — same fix
+            # applied here before an STT sweep hits it identically.
+            num_train_epochs=train_cfg.get("num_train_epochs", 3),
+            max_steps=int(train_cfg["max_steps"]) if train_cfg.get("max_steps") else -1,
             per_device_train_batch_size=train_cfg["per_device_train_batch_size"],
             per_device_eval_batch_size=train_cfg["per_device_eval_batch_size"],
             gradient_accumulation_steps=train_cfg["gradient_accumulation_steps"],
@@ -225,7 +283,6 @@ class STTTrainer(BaseTrainer):
             # stt_config.yaml yet either — see the yaml diff). .get() with a
             # False fallback since older snapshots/configs won't have it.
             bf16=bool(train_cfg.get("bf16", False)),
-            evaluation_strategy=train_cfg["evaluation_strategy"],
             eval_steps=train_cfg["eval_steps"],
             save_steps=train_cfg["save_steps"],
             logging_steps=train_cfg["logging_steps"],
@@ -233,6 +290,14 @@ class STTTrainer(BaseTrainer):
             load_best_model_at_end=True,
             metric_for_best_model="wer",
             greater_is_better=False,
+            # FIXED (2026-08-11) — real gap found preparing the Kaggle scale-up
+            # script: stt_config.yaml has had save_total_limit: 2 the whole
+            # time, but this call never read it — every checkpoint was kept
+            # forever, unbounded. Same pattern llm_trainer.py already uses
+            # correctly for this exact parameter. Matters most on a long
+            # Kaggle run specifically: unbounded checkpoints on a 20GB working
+            # disk risk killing a session partway through a 12-hour budget.
+            save_total_limit=int(train_cfg["save_total_limit"]) if train_cfg.get("save_total_limit") else None,
             # FIXED — vraie cause du KeyError: 'input_features'. Le dataset
             # Gold est correct (vérifié: input_features + labels bien présents
             # sur disque). Mais Trainer, avec remove_unused_columns=True (le
@@ -260,6 +325,19 @@ class STTTrainer(BaseTrainer):
             # input_features via un stack conv, pas des embeddings) reste
             # non couvert. use_reentrant=False n'a pas cette contrainte.
             gradient_checkpointing_kwargs={"use_reentrant": False},
+            # NEW (Phase 6, 2026-08-11): {} unless self.config['distributed']
+            # sets a strategy — zero effect on existing behaviour by default.
+            # Same shared BaseTrainer method LLMTrainer already uses — see
+            # distributed_training.py's header for the honest scope of what
+            # this proves vs. what still needs real multi-GPU hardware.
+            **self.build_distributed_kwargs(),
+            # FIXED (2026-08-11) — real Kaggle crash: TypeError:
+            # Seq2SeqTrainingArguments.__init__() got an unexpected keyword
+            # argument 'evaluation_strategy'. transformers 4.46+ (Kaggle's
+            # pre-installed version) removed that name entirely, keeping
+            # only eval_strategy. Was a hardcoded evaluation_strategy=...
+            # kwarg above this comment — now version-detected instead.
+            **self.eval_strategy_kwarg(Seq2SeqTrainingArguments, train_cfg["evaluation_strategy"]),
         )
 
         data_collator = DataCollatorSpeechSeq2SeqWithPadding(

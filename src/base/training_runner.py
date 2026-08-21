@@ -497,6 +497,22 @@ class TrainingRunner:
             except Exception:  # noqa: BLE001
                 pass
 
+            # NEW (2026-08-19): Chatterbox structurally cannot be
+            # instantiated in-process here — chatterbox-tts needs
+            # torch>=2.6.0, this process has torch==2.5.1 loaded (confirmed
+            # via a real ModuleNotFoundError/ImportError from
+            # ChatterboxTrainer.load_model()'s own guard). Branches to a
+            # subprocess in venv-chatterbox instead, BEFORE resolve_trainer_
+            # class()/cls(self.config) below ever run — those two lines are
+            # exactly what raised the ImportError, so Chatterbox must never
+            # reach them. Every OTHER architecture (llm/stt/tts-speecht5)
+            # falls through unchanged below this block, byte-for-byte the
+            # same as before this fix.
+            architecture = (self.config.get("model", {}).get("architecture") or "").lower().strip()
+            if self.model_type == "tts" and architecture == "chatterbox":
+                self._run_chatterbox_via_subprocess()
+                return
+
             cls = self._trainer_cls or resolve_trainer_class(
                 self.model_type,
                 architecture=self.config.get("model", {}).get("architecture"),
@@ -733,6 +749,153 @@ class TrainingRunner:
             pass
         return info
 
+    def _run_chatterbox_via_subprocess(self) -> None:
+        """
+        Chatterbox bridge — spawns venv-chatterbox's own python.exe running
+        src/trainers/chatterbox_sweep.py --mode single, instead of importing
+        ChatterboxTrainer in THIS process (confirmed impossible — see the
+        call site in _run() for the real ImportError this replaces). Passes
+        this run's REAL, already-resolved self.config through a temp JSON
+        file — not chatterbox_sweep.py's own BASE_CONFIG defaults — so Grid
+        Search/Optuna overrides actually reach real training, not just a
+        single launch. Passes this run's REAL self.run_id too, so results
+        land under the exact id the web UI and Benchmarking both already
+        expect, not a second, disconnected id this script would otherwise
+        mint on its own.
+
+        Real, known limitation, not glossed over: this does NOT relay live
+        per-step SSE progress the way the in-process path does —
+        subprocess.Popen()'s stdout is read line-by-line as it arrives, but
+        chatterbox_sweep.py's own prints aren't structured SSE events, so
+        the UI will show "training" with no live loss curve until the
+        subprocess actually finishes, then jump straight to a result. This
+        wasn't a priority for now given every real local attempt so far has
+        OOM'd within seconds of starting — real live-streaming would be
+        separate, genuine work worth doing once a multi-minute Kaggle run
+        actually makes that gap visible.
+        """
+        import json
+        import os
+        import subprocess
+        import tempfile
+
+        self._set_status(STATUS_LOADING)
+        self.push("start", {
+            "step": 0, "max_steps": None, "epoch": 0.0, "pct": 0.0,
+            "message": "delegating to venv-chatterbox (subprocess) — see "
+                       "the server's own console for live output in the meantime",
+        })
+
+        project_root = Path(__file__).resolve().parent.parent.parent
+
+        venv_python = os.environ.get("CHATTERBOX_VENV_PYTHON")
+        if not venv_python:
+            candidate = project_root / "venv-chatterbox" / "Scripts" / "python.exe"
+            if not candidate.exists():
+                candidate = project_root / "venv-chatterbox" / "bin" / "python"
+            venv_python = str(candidate)
+        if not Path(venv_python).exists():
+            raise RuntimeError(
+                f"venv-chatterbox python not found at {venv_python!r}. Set the "
+                f"CHATTERBOX_VENV_PYTHON environment variable to the real path, "
+                f"or confirm venv-chatterbox exists at the project root."
+            )
+
+        if not self.source_gold_dir:
+            raise RuntimeError("source_gold_dir not set — cannot determine which TTS Gold dataset to use.")
+        dataset_run_id = self.source_gold_dir.name
+
+        config_path = Path(tempfile.gettempdir()) / f"chatterbox_config_{self.run_id}.json"
+        with open(config_path, "w", encoding="utf-8") as f:
+            json.dump(self.config, f)
+
+        cmd = [
+            venv_python, "src/trainers/chatterbox_sweep.py",
+            "--mode", "single",
+            "--dataset-run-id", dataset_run_id,
+            "--config-file", str(config_path),
+            "--run-id", self.run_id,
+        ]
+
+        self._set_status(STATUS_TRAINING)
+        # FIXED (2026-08-19, confirmed via a real UnicodeEncodeError): every
+        # trainer's own BaseTrainer.__init__ prints an emoji ("✅ {name}
+        # initialized") that has worked fine in every terminal all session —
+        # this crashed specifically because piping a subprocess's stdout
+        # (rather than a real console) can make Windows silently fall back
+        # to cp1252 for the CHILD's own stdout encoding, and cp1252 has no
+        # mapping for U+2705 at all. This is about how the child WRITES,
+        # not how this process reads — encoding= below on Popen only
+        # affects decoding on this side, so PYTHONIOENCODING has to be set
+        # in the child's own environment instead. Scoped to just this
+        # subprocess call, not a system-wide env change.
+        child_env = os.environ.copy()
+        child_env["PYTHONIOENCODING"] = "utf-8"
+        process = subprocess.Popen(
+            cmd, cwd=str(project_root), env=child_env,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace", bufsize=1,
+        )
+        while process.poll() is None:
+            if self.stop_event.is_set():
+                process.terminate()
+                self.push("stopping", {
+                    "step": 0, "max_steps": None, "epoch": None, "pct": None,
+                    "message": "stop requested — terminating the venv-chatterbox subprocess",
+                })
+                process.wait(timeout=10)
+                break
+            line = process.stdout.readline()
+            if line:
+                print(f"[chatterbox subprocess] {line.rstrip()}", flush=True)
+
+        # Drain anything left after the loop exits (process finished or was terminated)
+        for line in process.stdout:
+            print(f"[chatterbox subprocess] {line.rstrip()}", flush=True)
+
+        returncode = process.returncode
+
+        # The subprocess's OWN run_one_trial() already wrote a real
+        # training_result.json under this exact run_id (chatterbox_sweep.py)
+        # — read it back rather than trusting returncode alone. A clean
+        # process exit and "training actually succeeded" are two different
+        # claims — this project already found and fixed exactly that gap
+        # once before (the Optuna false-success bug, §7.9: a crashed trial
+        # showing "done" because only thread-alive was checked, not real
+        # success). Same discipline applied here.
+        result_path = GOLD_ROOT / self.model_type / self.run_id / "training_result.json"
+        if result_path.exists():
+            with open(result_path, encoding="utf-8") as f:
+                subprocess_result = json.load(f)
+            real_status = subprocess_result.get("status", STATUS_ERROR)
+        else:
+            real_status = STATUS_ERROR
+            subprocess_result = {
+                "error_message": f"subprocess exited {returncode} with no "
+                                  f"training_result.json written — see the "
+                                  f"server console output above for the real cause."
+            }
+
+        if real_status == STATUS_COMPLETED:
+            final_train = subprocess_result.get("final_train") or {}
+            self.push("train_end", {
+                "step": final_train.get("step"),
+                "max_steps": final_train.get("max_steps"),
+                "epoch": final_train.get("epoch"),
+                "pct": 100.0,
+                "best_metric": None,
+            })
+            self._set_status(STATUS_STOPPED if self.stop_event.is_set() else STATUS_COMPLETED)
+        else:
+            error_message = subprocess_result.get("error_message") or (
+                f"venv-chatterbox subprocess failed (exit {returncode}) — "
+                f"see the server console for the full real traceback."
+            )
+            self.push("error", {"message": error_message})
+            self._set_status(STATUS_ERROR, error=error_message)
+
+        self.push("end", {"status": self.status})
+
     def _release_gpu(self) -> None:
         """
         3 Go de VRAM (GTX 1050) = zéro marge. Le runner reste référencé au niveau
@@ -740,8 +903,35 @@ class TrainingRunner:
         puisse encore lire son statut. Mais si on garde `self.trainer`, le modèle
         reste épinglé en VRAM et le run SUIVANT part direct en CUDA OOM.
         Donc: on lâche la référence, gc, puis empty_cache().
+
+        FIXED (2026-08-18, confirmed via real, reproducible measurements —
+        a consistent +~590MB per completed Grid Search cell, matching this
+        model's own all_params count × 4 bytes almost exactly): the
+        del/gc/empty_cache above was already correct but NOT sufficient by
+        itself. accelerate.state.{PartialState,AcceleratorState,
+        GradientState} are real, documented process-wide singletons
+        (Borg/Monostate pattern — self.__dict__ = self._shared_state, a
+        CLASS-level dict every instance shares, which survives
+        independently of any individual Accelerator/Trainer instance being
+        garbage collected). Every Seq2SeqTrainer/SFTTrainer construction
+        creates a fresh Accelerator() internally, which populates this
+        shared state — and nothing was ever clearing it between runs, so
+        it kept holding a live reference to the previous run's model long
+        after self.trainer = None dropped only THIS class's own reference.
+        Confirmed directly against the real installed accelerate==0.32.1
+        source (accelerate/state.py): all three classes expose their own
+        _reset_state(), the same mechanism HF's own test suite uses
+        between test cases — not invented here. Must run BEFORE
+        gc.collect()/empty_cache() below, so whatever the singleton was
+        holding actually becomes collectable in the same pass.
         """
         self.trainer = None
+        try:
+            from accelerate.state import AcceleratorState, GradientState
+            AcceleratorState._reset_state(reset_partial_state=True)
+            GradientState._reset_state()
+        except Exception:  # noqa: BLE001
+            pass
         gc.collect()
         try:
             import torch
@@ -753,24 +943,30 @@ class TrainingRunner:
 
 
 # ---------------------------------------------------------------------------
-# Singleton module-level (même forme que `training_state` dans app.py)
+# CHANGED (OI-11 fix): was one module-level _ACTIVE_RUNNER, global regardless
+# of model_type — an LLM run and an STT run blocked each other even though
+# they'd never compete for the same GPU. Now a thin, model_type-aware
+# wrapper around src/base/active_work_registry.py, shared with
+# grid_search_runner.py's get_active_sweep()/set_active_sweep() (same
+# underlying storage) — so a single LLM run and an LLM Grid Search sweep
+# correctly still block each other (they really do compete), while an LLM
+# run and an STT run no longer do.
+#
+# Every caller of get_active_runner()/set_active_runner() now needs to pass
+# model_type — this is a real, deliberate signature change, not backward
+# compatible. See app.py for the migrated call sites.
 # ---------------------------------------------------------------------------
 
-_ACTIVE_RUNNER: Optional[TrainingRunner] = None
-_RUNNER_LOCK = threading.Lock()
+from src.base import active_work_registry
 
 
-def get_active_runner() -> Optional[TrainingRunner]:
-    with _RUNNER_LOCK:
-        return _ACTIVE_RUNNER
+def get_active_runner(model_type: str) -> Optional[TrainingRunner]:
+    return active_work_registry.get_active("runner", model_type)
 
 
-def set_active_runner(runner: Optional[TrainingRunner]) -> Optional[TrainingRunner]:
-    global _ACTIVE_RUNNER
-    with _RUNNER_LOCK:
-        _ACTIVE_RUNNER = runner
-        return _ACTIVE_RUNNER
+def set_active_runner(model_type: str, runner: Optional[TrainingRunner]) -> Optional[TrainingRunner]:
+    return active_work_registry.set_active("runner", model_type, runner)
 
 
-def clear_active_runner() -> None:
-    set_active_runner(None)
+def clear_active_runner(model_type: str) -> None:
+    set_active_runner(model_type, None)

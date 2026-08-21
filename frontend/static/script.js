@@ -62,7 +62,19 @@ const PIPELINE_SCHEMA = {
             { key: "fix_encoding", label: "Fix Encoding (ftfy)", type: "boolean", default: true, group: "Text Cleaning" },
         ],
         model: [
-            { key: "model_id", label: "Model ID", type: "text", default: "facebook/mms-tts-ara" },
+            { key: "architecture", label: "Architecture", type: "select", default: "chatterbox",
+              options: [
+                  { value: "chatterbox", label: "Chatterbox (MIT, proven on Kaggle)" },
+                  { value: "speecht5", label: "SpeechT5 (permissive, untested — OI-34)" },
+              ] },
+            // FIXED (2026-08-15): was "facebook/mms-tts-ara" — MMS was fully
+            // deleted from this project for a licence conflict (§10 P5.1).
+            // Harmless for Chatterbox until now (its gold() branch never
+            // reads model_id), but _gold_speecht5() does — a real crash
+            // waiting on the first UI-driven SpeechT5 run. Kept in sync with
+            // the architecture select via wireTtsArchitectureSync() below,
+            // not just a static default that only matches one architecture.
+            { key: "model_id", label: "Model ID", type: "text", default: "ResembleAI/chatterbox" },
             { key: "task", label: "Task", type: "text", default: "text-to-speech" },
             { key: "use_flash_attention_2", label: "Use Flash Attention 2", type: "boolean", default: false },
         ]
@@ -114,6 +126,23 @@ function renderField(field, section) {
         </div>`;
     }
 
+    // NEW (2026-08-15): "select" type — first use is PIPELINE_SCHEMA.tts.model's
+    // architecture field, but written generically (field.options = [{value,label}])
+    // so any future schema entry can use it — same "shared renderer, not a
+    // one-off" reasoning as boolean/number/text above.
+    if (field.type === 'select') {
+        const opts = (field.options || []).map(o =>
+            `<option value="${o.value}" ${o.value === field.default ? 'selected' : ''}>${o.label || o.value}</option>`
+        ).join('');
+        return `
+        <div style="${widthStyle}">
+            <label style="font-size: 12px; font-weight: 600; color: #64748b; display: block; margin-bottom: 4px;">${field.label}</label>
+            <select id="${id}" style="padding: 8px; border: 1px solid #cbd5e1; border-radius: 4px; width: 100%; font-size: 13px; box-sizing: border-box; background: white;">
+                ${opts}
+            </select>
+        </div>`;
+    }
+
     const inputType = field.type === 'number' ? 'number' : 'text';
     const stepAttr = field.step ? `step="${field.step}"` : '';
     return `
@@ -147,6 +176,38 @@ function renderAdvancedConfig() {
 
     document.getElementById('dataset-config-fields').innerHTML = renderConfigSection(schema.dataset, 'dataset');
     document.getElementById('model-config-fields').innerHTML = renderConfigSection(schema.model, 'model');
+
+    if (pipelineType === 'tts') {
+        wireTtsArchitectureSync();
+    }
+}
+
+// NEW (2026-08-15): keeps model_id and target_sample_rate in sync with
+// whichever architecture is selected. Confirmed real crash otherwise, not
+// theoretical: SpeechT5's feature extractor hard-validates sampling_rate
+// and raises ValueError on mismatch (16000 expected, 22050 is the shared
+// pipeline default); _gold_speecht5() would also try to load whatever
+// model_id was left over from Chatterbox. Not wired through renderField()/
+// collectAdvancedConfig() (shared with every other pipeline) — scoped to
+// this one TTS-specific need, same targeted-listener pattern
+// renderLoraTrainingFields() already uses for the LoRA tab.
+const TTS_ARCHITECTURE_DEFAULTS = {
+    chatterbox: { model_id: "ResembleAI/chatterbox", target_sample_rate: 22050 },
+    speecht5:   { model_id: "microsoft/speecht5_tts", target_sample_rate: 16000 },
+};
+
+function wireTtsArchitectureSync() {
+    const archEl = document.getElementById('cfg_model_architecture');
+    if (!archEl || archEl.dataset.syncWired) return;
+    archEl.dataset.syncWired = 'true';
+    archEl.addEventListener('change', () => {
+        const defaults = TTS_ARCHITECTURE_DEFAULTS[archEl.value];
+        if (!defaults) return;
+        const modelIdEl = document.getElementById('cfg_model_model_id');
+        const sampleRateEl = document.getElementById('cfg_dataset_target_sample_rate');
+        if (modelIdEl) modelIdEl.value = defaults.model_id;
+        if (sampleRateEl) sampleRateEl.value = defaults.target_sample_rate;
+    });
 }
 
 function collectAdvancedConfig() {
@@ -1032,6 +1093,9 @@ function switchTab(tabId) {
     if (tabId === 'chatbot') {
         initChatbotTab();
     }
+    if (tabId === 'overview') {
+       initOverviewTab();
+    }
 
     // 4. Highlight clicked button (kenu mawjoud)
     const activeBtn = document.querySelector(`.menu-btn[onclick="switchTab('${tabId}')"]`);
@@ -1584,6 +1648,7 @@ function resetStopButton() {
 // Initialisation au chargement
 window.onload = () => {
     initCharts();
+    initOverviewTab();
     
     // Interactions pour les tags (Modules LoRA)
     document.querySelectorAll('.tag').forEach(tag => {
@@ -2819,4 +2884,146 @@ function exportBenchmarkCsv() {
     const url = `/api/benchmarking/export/${benchmarkState.modelType}`
               + `?run_ids=${encodeURIComponent(benchmarkState.selected.join(','))}`;
     window.location.href = url;
+}
+
+
+
+
+
+
+
+
+
+// === Executive Overview — real data (2026-08-20) =========================
+// Mirrors loadBenchmarkRuns()'s own fetch/loading/error pattern exactly —
+// same shape already proven for the Benchmarking tab, not a new style.
+
+function ovEsc(value) {
+    return String(value ?? '').replace(/[&<>"']/g,
+        c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+async function initOverviewTab() {
+    // Guard: only run if this page actually has the Executive Overview
+    // panel in its DOM. Called unconditionally from window.onload below
+    // (this tab is the default, pre-active one — not reached via
+    // switchTab() on first load the way other tabs are), so this needs to
+    // be safe to call even if a different role's dashboard doesn't have
+    // these elements at all.
+    if (!document.getElementById('ov-dataset-list')) return;
+    await loadSystemOverview();
+}
+
+async function loadSystemOverview() {
+    const datasetList = document.getElementById('ov-dataset-list');
+    const repoTree = document.getElementById('ov-repo-tree');
+
+    try {
+        const res = await fetch('/api/system/overview');
+        const data = await res.json();
+        if (data.status !== 'success') throw new Error(data.message || 'Réponse inattendue');
+
+        renderHardware(data.hardware);
+        renderDatasetList(data.datasets);
+        renderRepoTree(data.repo_tree);
+    } catch (err) {
+        if (datasetList) {
+            datasetList.innerHTML = `<div class="bm-empty" style="padding:16px;">
+                <i class="fas fa-triangle-exclamation"></i>
+                <p>${ovEsc(err.message)}</p></div>`;
+        }
+        if (repoTree) {
+            repoTree.innerHTML = `<p style="padding:8px;color:#999;">${ovEsc(err.message)}</p>`;
+        }
+    }
+}
+
+function renderHardware(hw) {
+    // Defensive: bail cleanly if these elements aren't on the current
+    // page rather than throwing on a null getElementById() result.
+    if (!document.getElementById('ov-vram-value')) return;
+
+    // VRAM — a real "not available" state (no GPU, or torch.cuda not
+    // available) is shown honestly rather than a fake number, since the
+    // mock's own always-full-looking bar was never true for this hardware.
+    if (hw.vram && hw.vram.available) {
+        document.getElementById('ov-vram-value').innerHTML =
+            `<strong>${hw.vram.used_gb}</strong> / ${hw.vram.total_gb} GB`;
+        document.getElementById('ov-vram-fill').style.width = hw.vram.pct + '%';
+        document.getElementById('ov-vram-pct').textContent = hw.vram.pct + '% utilized';
+        document.getElementById('ov-vram-free').textContent =
+            (hw.vram.total_gb - hw.vram.used_gb).toFixed(1) + ' GB free';
+    } else {
+        document.getElementById('ov-vram-value').innerHTML = '<strong>—</strong> no CUDA GPU detected';
+        document.getElementById('ov-vram-pct').textContent = 'n/a';
+        document.getElementById('ov-vram-free').textContent = '';
+    }
+
+    document.getElementById('ov-ram-value').innerHTML =
+        `<strong>${hw.ram.used_gb}</strong> / ${hw.ram.total_gb} GB`;
+    document.getElementById('ov-ram-fill').style.width = hw.ram.pct + '%';
+    document.getElementById('ov-ram-pct').textContent = hw.ram.pct + '% utilized';
+    document.getElementById('ov-ram-free').textContent =
+        (hw.ram.total_gb - hw.ram.used_gb).toFixed(1) + ' GB free';
+
+    document.getElementById('ov-disk-value').innerHTML =
+        `<strong>${hw.disk.used_gb}</strong> / ${hw.disk.total_gb} GB`;
+    document.getElementById('ov-disk-fill').style.width = hw.disk.pct + '%';
+    document.getElementById('ov-disk-pct').textContent = hw.disk.pct + '% utilized';
+    document.getElementById('ov-disk-free').textContent =
+        (hw.disk.total_gb - hw.disk.used_gb).toFixed(1) + ' GB free';
+}
+
+function renderDatasetList(datasets) {
+    const el = document.getElementById('ov-dataset-list');
+    if (!el) return;
+
+    el.innerHTML = datasets.map(d => {
+        if (!d.found) {
+            return `<div class="stat-box"><p>${d.model_type.toUpperCase()}</p><h4 style="color:#999;">No Gold dataset yet</h4></div>`;
+        }
+        const split = (d.split_pct != null) ? `${d.split_pct}% / ${(100 - d.split_pct).toFixed(1)}%` : '—';
+        const rows = (d.val_rows != null) ? `${d.train_rows} / ${d.val_rows}` : `${d.train_rows ?? '—'}`;
+        return `<div class="stat-box">
+            <p>${ovEsc(d.model_type.toUpperCase())} — TRAIN/VAL ROWS</p>
+            <h4>${ovEsc(String(rows))}</h4>
+            <p style="margin-top:4px;font-size:11px;color:#999;">
+                Split ${ovEsc(split)} · built ${ovEsc(d.built_at)} · <code>${ovEsc(d.run_id)}</code>
+            </p>
+        </div>`;
+    }).join('');
+}
+
+const OV_FILE_ICONS = {
+    py: 'fab fa-python', json: 'far fa-file-code', yaml: 'far fa-file-alt', yml: 'far fa-file-alt',
+    js: 'far fa-file-code', html: 'far fa-file-code', css: 'far fa-file-code', md: 'far fa-file-alt',
+};
+
+function ovFileIcon(name) {
+    const ext = name.includes('.') ? name.split('.').pop().toLowerCase() : '';
+    return OV_FILE_ICONS[ext] || 'far fa-file';
+}
+
+function renderRepoTree(tree) {
+    const container = document.getElementById('ov-repo-tree');
+    const badge = document.getElementById('ov-repo-badge');
+    if (!container) return;
+
+    function countModules(node) {
+        if (!node.children) return 0;
+        return node.children.filter(c => c.type === 'dir').length +
+            node.children.reduce((sum, c) => sum + countModules(c), 0);
+    }
+    if (badge) badge.textContent = `${countModules(tree)} modules`;
+
+    function renderNode(node) {
+        if (node.type === 'file') {
+            return `<li><i class="${ovFileIcon(node.name)}"></i> ${ovEsc(node.name)}</li>`;
+        }
+        const children = (node.children || []).map(renderNode).join('');
+        return `<li><i class="fas fa-chevron-down"></i> <i class="far fa-folder-open"></i> ${ovEsc(node.name)}/
+            <ul>${children}</ul></li>`;
+    }
+
+    container.innerHTML = `<ul>${renderNode(tree)}</ul>`;
 }

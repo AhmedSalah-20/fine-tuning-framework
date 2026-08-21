@@ -41,6 +41,7 @@ from typing import Any, Dict, Optional
 from ruamel.yaml import YAML
 
 from src.base.benchmark_service import adapter_dir, SUPPORTED_TYPES
+from src.base.config_manager import AVAILABLE_TARGET_MODULES
 
 INFERENCE_CONFIG_PATH = Path("configs") / "inference_config.yaml"
 
@@ -112,6 +113,43 @@ def deploy_run(model_type: str, run_id: str) -> Dict[str, Any]:
             f"No adapter found at {resolved} — this run may not have a "
             f"saved adapter yet, or run_id is wrong."
         )
+
+    # FIXED (OI-49, 2026-08-20): the earlier half of OI-46's fix (§7.19) —
+    # that fix checks architecture at load time; this checks it at DEPLOY
+    # time instead, so a mismatch is refused immediately rather than
+    # silently written to inference_config.yaml. Scoped to "tts" only —
+    # STT/LLM have no multi-architecture ambiguity today.
+    #
+    # UPDATED (2026-08-20, same day): originally hardcoded to refuse
+    # anything not literally "chatterbox" — correct at the time (nothing
+    # else was servable), but stale the moment SpeechT5Engine went
+    # in-process (§5.6). Now checks against AVAILABLE_TARGET_MODULES["tts"]
+    # — config_manager.py's own existing, authoritative list of known TTS
+    # architectures — instead of a second, hardcoded copy of that same
+    # fact drifting out of sync with it. Any architecture NOT in that
+    # table still gets refused (a real, currently-unserveable one, or a
+    # typo) — this isn't looser, it's the same "known architectures only"
+    # rule, just reading from one real source of truth instead of a
+    # duplicated string. Same "absent record = proceed, don't silently
+    # refuse" rule as before: adapters saved before OI-46 existed —
+    # including the real Kaggle Chatterbox adapter currently in use —
+    # have no architecture.json and must still be deployable.
+    if model_type == "tts":
+        arch_file = resolved / "architecture.json"
+        if arch_file.is_file():
+            import json
+            with open(arch_file, encoding="utf-8") as f:
+                recorded_arch = json.load(f).get("architecture")
+            known_architectures = list(AVAILABLE_TARGET_MODULES.get("tts", {}).keys())
+            if recorded_arch not in known_architectures:
+                raise RuntimeError(
+                    f"Refusing to deploy run {run_id!r} — its own recorded "
+                    f"architecture is {recorded_arch!r}, which isn't a TTS "
+                    f"architecture this framework currently knows how to serve "
+                    f"({known_architectures}). Deploying it would silently break "
+                    f"TTS (OI-46/OI-49). Check the run's own architecture.json, "
+                    f"or deploy a different run."
+                )
 
     data = _load_raw()
     if model_type not in data or data[model_type] is None:

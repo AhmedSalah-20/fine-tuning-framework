@@ -88,6 +88,27 @@ class BaseTrainer(ABC):
         from src.base.distributed_training import build_distributed_kwargs
         return build_distributed_kwargs(self.config.get("distributed"))
 
+    # NEW (2026-08-11): confirmed via a real Kaggle crash, not theoretical —
+    # transformers renamed evaluation_strategy -> eval_strategy at 4.41, then
+    # REMOVED the old name entirely at 4.46. Locally pinned to 4.44.2
+    # specifically to stay in the safe window where both names still work —
+    # but Kaggle's own pre-installed transformers is 4.46+, and Cell 1 of
+    # both Kaggle scripts deliberately doesn't touch transformers at all, so
+    # whatever version Kaggle ships with is what actually runs.
+    # TypeError: Seq2SeqTrainingArguments.__init__() got an unexpected
+    # keyword argument 'evaluation_strategy' was the real, live error this
+    # was built to fix — same underlying break would hit llm_trainer.py's
+    # TrainingArguments too, since it inherits the same renamed parameter.
+    def eval_strategy_kwarg(self, args_class, value):
+        """Returns {'eval_strategy': value} or {'evaluation_strategy': value}
+        — whichever the installed transformers version's TrainingArguments-
+        family class actually accepts, detected via real introspection of
+        the live class, not a guess at which version is installed."""
+        import inspect
+        params = set(inspect.signature(args_class.__init__).parameters)
+        key = "eval_strategy" if "eval_strategy" in params else "evaluation_strategy"
+        return {key: value}
+
     def apply_lora(self, model):
         """Wraps an ALREADY-LOADED model with get_peft_model(), calling
         prepare_model_for_kbit_training() first if 4-bit is on. Use this when

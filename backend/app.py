@@ -26,11 +26,32 @@ from typing import Optional, Dict, Any, List
 # Setup System Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+# FORCE-IMPORT ORDER FIX (2026-08-15, confirmed via a real multi-round crash
+# hunt): transformers.WhisperProcessor must be the FIRST thing in this
+# process to touch torchvision. Its import chain (processing_utils.py ->
+# image_utils.py) does one-time native operator registration
+# (torch.library.register_fake("torchvision::nms", ...)) that only succeeds
+# cleanly the first time it runs. `datasets` does its own audio/vision
+# backend probing when imported; if it loads first — anywhere in the
+# process — the SAME WhisperProcessor import later crashes with a native
+# access violation (Windows STATUS_ACCESS_VIOLATION / 0xC0000005) instead of
+# a normal Python exception. Reordering the two imports inside
+# stt_pipeline.py alone was NOT enough: llm_pipeline.py (imported first,
+# directly below) pulls datasets in transitively via data_sources.py before
+# stt_pipeline.py ever runs, recreating the exact bad order through a
+# different path. This is the one place early enough to actually control
+# what the whole process sees first, regardless of which pipeline files get
+# imported in what order afterward.
+from transformers import WhisperProcessor  # noqa: F401 — import-order guard, not used directly here
+
 from src.pipelines.llm_pipeline import LLMPipeline
 from src.pipelines.stt_pipeline import STTPipeline
 from src.pipelines.tts_pipeline import TTSPipeline
 from src.base.persistence import save_gold_dataset
-from src.base.config_manager import ConfigManager, LORA_PRESETS, ENVIRONMENT_PROFILES, AVAILABLE_TARGET_MODULES
+from src.base.config_manager import (
+    ConfigManager, LORA_PRESETS, ENVIRONMENT_PROFILES, AVAILABLE_TARGET_MODULES,
+    resolve_tts_architecture_entry,
+)
 from src.base.training_runner import (
     TrainingRunner,
     get_active_runner,
@@ -51,6 +72,8 @@ from src.base.optuna_runner import OptunaRunner
 from src.inference.stt_engine import STTEngine
 from src.inference.llm_engine import LLMEngine
 from src.inference.tts_client import TTSClient
+from src.inference.speecht5_engine import SpeechT5Engine
+from src.inference.tts_router import TTSEngineRegistry
 
 # ==========================================
 # 1. LOGGING & APP INITIALIZATION
@@ -152,7 +175,15 @@ inference_config = load_config("configs/inference_config.yaml")
 
 stt_inference_cfg = inference_config.get("stt", {})
 STT_ADAPTER_PATH = stt_inference_cfg.get("adapter_path")
-stt_engine = STTEngine(stt_config, adapter_path=STT_ADAPTER_PATH)
+# FIXED (2026-08-20): stt_engine.py now supports a model_id override, the
+# same mechanism llm_engine.py already had — see that file's own header
+# for the real crash this was found from (a large-v3 adapter loaded
+# against a still-whisper-small base model, a genuine size mismatch).
+stt_engine = STTEngine(
+    stt_config,
+    model_id=stt_inference_cfg.get("model_id", "openai/whisper-small"),
+    adapter_path=STT_ADAPTER_PATH,
+)
 
 llm_inference_cfg = inference_config.get("llm", {})
 LLM_ADAPTER_PATH = llm_inference_cfg.get("adapter_path")
@@ -174,14 +205,46 @@ llm_engine = LLMEngine(
     adapter_path=LLM_ADAPTER_PATH,
 )
 
-# NEW (§5.6, 2026-08-07): TTS goes through a separate microservice, not an
-# in-process engine like STT/LLM — see tts_client.py's own header for why
-# (real torch version conflict, same one that forced venv-chatterbox to
-# exist for training). Reads TTS_SERVICE_URL from the environment, defaults
-# to localhost for local dev. TTS's own adapter/reference-audio paths live
-# in tts_service/app.py, not here — that's a separate process, reading the
-# same configs/inference_config.yaml independently.
+# NEW (§5.6, 2026-08-07): Chatterbox goes through a separate microservice,
+# not an in-process engine like STT/LLM — see tts_client.py's own header
+# for why (real torch version conflict, same one that forced
+# venv-chatterbox to exist for training). Reads TTS_SERVICE_URL from the
+# environment, defaults to localhost for local dev. Chatterbox's own
+# adapter/reference-audio paths live in tts_service/app.py, not here —
+# that's a separate process, reading the same configs/inference_config.yaml
+# independently.
 tts_client = TTSClient()
+
+# NEW (2026-08-20): SpeechT5, unlike Chatterbox, has no torch-version
+# conflict with this venv — it has been training here successfully all
+# session (Grid Search, Optuna, every real SpeechT5 run in CLAUDE.md
+# §7.12/§7.14, all torch==2.5.1). No separate service needed; this loads
+# in-process, the same pattern as stt_engine/llm_engine above. The
+# /api/tts/synthesize route below picks between this and tts_client based
+# on the deployed adapter's own recorded architecture (the same
+# architecture.json mechanism OI-46/OI-49 already use), re-checked fresh
+# on every call rather than fixed at startup — so a Benchmarking deploy
+# takes effect on the very next synthesize call, not just after a
+# restart.
+tts_inference_cfg = inference_config.get("tts", {})
+TTS_ADAPTER_PATH = tts_inference_cfg.get("adapter_path")
+speecht5_engine = SpeechT5Engine(
+    tts_config,
+    adapter_path=TTS_ADAPTER_PATH,
+    reference_audio_path=tts_inference_cfg.get("reference_audio_path"),
+    device=tts_inference_cfg.get("speecht5_device", "cpu"),
+    max_length=tts_inference_cfg.get("speecht5_max_length", 1024),
+)
+
+# NEW (2026-08-20): the actual reusable-framework contract for TTS —
+# mirrors resolve_trainer_class()'s own registry pattern from the
+# training side. Adding a third TTS architecture later means building an
+# engine exposing synthesize_wav_bytes(text) -> bytes and registering it
+# here, once — nothing in /api/tts/synthesize below needs to change to
+# pick it up. See tts_router.py's own header for the full reasoning.
+tts_registry = TTSEngineRegistry()
+tts_registry.register("chatterbox", tts_client)
+tts_registry.register("speecht5", speecht5_engine)
 
 # FIXED (Phase 2): /api/training/status and /api/training/start/{model_type} below
 # both do `global training_state` and then read/write into it, but nothing in this
@@ -730,6 +793,11 @@ def process_tts_pipeline(request: PipelineRequest):
             logger.info(f"⚙️ Model config applied: {adv_model}")
 
         pipeline = TTSPipeline(config=current_config)
+        # NEW (2026-08-15): captured once here so Gold persistence below can
+        # record it — same fallback pattern tts_pipeline.py's gold() already
+        # uses, so this can't silently disagree with what the pipeline
+        # itself actually did.
+        architecture = current_config.get("model", {}).get("architecture") or "chatterbox"
         results = pipeline.run()
         
         samples_data = []
@@ -770,6 +838,25 @@ def process_tts_pipeline(request: PipelineRequest):
             run_id = persist_info["run_id"]
             gold_paths = persist_info["paths"]
             logger.info(f"💾 Gold dataset saved: {persist_info['output_dir']}")
+
+            # NEW (2026-08-15): record which architecture this Gold dataset
+            # was built for. Real, concrete reason: SpeechT5's Gold columns
+            # (input_ids/labels/speaker_embeddings) and Chatterbox's
+            # (tgt_text_without_diacritization/audio) are NOT
+            # interchangeable — training against the wrong one crashes deep
+            # inside the trainer with a confusing KeyError, not a clear
+            # error. Nothing currently records this anywhere retrievable
+            # after the fact (list_training_runs() only reads
+            # lora_config.json, written at TRAINING time, not this one).
+            # Own small file rather than reusing lora_config.json's shape,
+            # since no LoRA/training config exists yet at this point in the
+            # flow — this is a pipeline-stage fact, not a training-stage one.
+            try:
+                gold_meta_path = Path(persist_info["output_dir"]) / "gold_metadata.json"
+                with open(gold_meta_path, "w", encoding="utf-8") as f:
+                    json.dump({"architecture": architecture}, f, indent=2)
+            except Exception as e:
+                logger.warning(f"⚠️ Could not write gold_metadata.json: {e}")
         except Exception as e:
             logger.warning(f"⚠️ Could not persist Gold dataset: {e}")
 
@@ -796,25 +883,46 @@ def process_tts_pipeline(request: PipelineRequest):
 
 
 @app.get("/api/config/{model_type}")
-async def get_config(model_type: str):
+async def get_config(model_type: str, architecture: str | None = None):
     """CHANGED (Phase 2): this route already existed but (a) had no 'tts' branch
     at all — a real gap, GET /api/config/tts always fell through to the error
     response — and (b) returned the raw YAML dict with no presets/environment
     info, so the LoRA & Quantization tab had nothing to hydrate itself from.
     Not currently called anywhere in script.js (grepped — no fetch references
     it), so widening its response shape here doesn't risk breaking anything
-    that already depends on the old bare-dict shape."""
+    that already depends on the old bare-dict shape.
+
+    UPDATED (2026-08-15): new optional ?architecture= query param. For
+    model_type="tts", presets/environments/available_target_modules are now
+    nested one level deeper by architecture in config_manager.py (Chatterbox
+    vs SpeechT5 have different target_modules, environment profiles, and
+    presets) — resolved here via the same resolve_tts_architecture_entry()
+    ConfigManager uses internally, so this route's RESPONSE SHAPE stays
+    exactly as flat as before and renderLoraForm()/renderLoraPresets()/
+    renderLoraTargetModules() need zero changes. Defaults to "chatterbox" if
+    not given, matching every other "or chatterbox" fallback already in this
+    codebase (tts_pipeline.py's gold(), ConfigManager._tts_architecture())."""
     if model_type not in _CONFIG_MAP:
         return JSONResponse(status_code=400, content={"status": "error", "message": f"Unknown model type: {model_type}"})
     cfg = _CONFIG_MAP[model_type]
+
+    presets = LORA_PRESETS.get(model_type, {})
+    environments = ENVIRONMENT_PROFILES.get(model_type, {})
+    target_modules = AVAILABLE_TARGET_MODULES.get(model_type, [])
+    if model_type == "tts":
+        arch = architecture or cfg.get("model", {}).get("architecture") or "chatterbox"
+        presets = resolve_tts_architecture_entry(presets, arch, {})
+        environments = resolve_tts_architecture_entry(environments, arch, {})
+        target_modules = resolve_tts_architecture_entry(target_modules, arch, [])
+
     return {
         "status": "success",
         "model": cfg.get("model", {}),
         "peft": cfg.get("peft", {}),
         "training": cfg.get("training", {}),
-        "presets": LORA_PRESETS.get(model_type, {}),
-        "environments": ENVIRONMENT_PROFILES.get(model_type, {}),
-        "available_target_modules": AVAILABLE_TARGET_MODULES.get(model_type, []),
+        "presets": presets,
+        "environments": environments,
+        "available_target_modules": target_modules,
     }
 
 
@@ -870,25 +978,53 @@ async def transcribe_audio(file: UploadFile = File(...)):
 @app.post("/api/tts/synthesize")
 async def synthesize_speech(request: TTSRequest):
     """CHANGED (§5.6, 2026-08-07): was a hardcoded stub returning a fixed
-    static file path regardless of input. Real synthesis now, proxied to
-    the standalone TTS microservice — see tts_client.py's own docstring
-    for why this is a separate service rather than in-process like STT/LLM.
+    static file path regardless of input. Real synthesis now.
 
     CHANGED again (2026-08-08): output_dir was "static/generated_audio" —
     a real, confirmed-wrong guess. The actual static mount, found by
     directly checking (line 75 of this file), is
     StaticFiles(directory="frontend/static") — a real 404 on a real test
     confirmed the mismatch. Fixed to write where /static/ URLs actually
-    resolve to, not where it seemed reasonable to assume."""
+    resolve to, not where it seemed reasonable to assume.
+
+    CHANGED again (2026-08-20): now architecture-aware via a real
+    registry (tts_router.py), not a hardcoded if/elif here. Checks the
+    currently DEPLOYED adapter's own recorded architecture — the same
+    architecture.json mechanism OI-46/OI-49 already use — fresh, on every
+    call, not cached at startup. This closes the remaining half of OI-49
+    too: a Benchmarking deploy now takes effect on the very next
+    synthesize call, not just after tts_service happens to restart. A
+    third TTS architecture later needs zero changes to this route — only
+    a new engine registered in tts_registry above."""
     try:
-        audio_bytes = tts_client.synthesize(request.text)
+        current_tts_cfg = load_config("configs/inference_config.yaml").get("tts", {})
+        current_adapter_path = current_tts_cfg.get("adapter_path")
+        architecture = tts_registry.default_architecture()
+        if current_adapter_path:
+            arch_file = Path(current_adapter_path) / "architecture.json"
+            if arch_file.is_file():
+                import json
+                with open(arch_file, encoding="utf-8") as f:
+                    architecture = json.load(f).get("architecture", tts_registry.default_architecture())
+
+        engine = tts_registry.resolve(architecture)
+        # FIXED (2026-08-20): a real bug found in live testing — the
+        # architecture ROUTING above already updates on every call, but
+        # without this, the resolved engine's own adapter state could
+        # still be stale from process startup. refresh() is a no-op for
+        # tts_client (Chatterbox) and a real reload-if-needed check for
+        # speecht5_engine — called unconditionally here since the route
+        # doesn't need to know or care which one it got back.
+        engine.refresh(current_adapter_path, current_tts_cfg.get("reference_audio_path"))
+        audio_bytes = engine.synthesize_wav_bytes(request.text)
+
         output_dir = Path(PROJECT_ROOT) / "frontend" / "static" / "generated_audio"
         output_dir.mkdir(parents=True, exist_ok=True)
         output_path = output_dir / f"tts_{uuid.uuid4().hex}.wav"
         output_path.write_bytes(audio_bytes)
         return {"status": "success", "audio_path": f"/static/generated_audio/{output_path.name}"}
     except Exception as e:
-        logger.error(f"❌ TTS synthesize error: {e}")
+        logger.error(f"❌ TTS synthesize error: {e}", exc_info=True)
         return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
 
 
@@ -953,6 +1089,21 @@ async def list_training_runs(model_type: str):
                 except Exception as e:
                     logger.warning(f"⚠️ Could not read {snapshot_path}: {e}")
 
+            # NEW (2026-08-15): gold_metadata.json only exists for tts runs
+            # built after this fix — older runs correctly show
+            # architecture: None rather than a guessed value.
+            # start_training() treats a missing file as a hard, explicit
+            # error, not a silent "assume chatterbox" — not guessing is the
+            # whole point.
+            gold_architecture = None
+            gold_meta_path = run_dir / "gold_metadata.json"
+            if gold_meta_path.exists():
+                try:
+                    with open(gold_meta_path, encoding="utf-8") as f:
+                        gold_architecture = json.load(f).get("architecture")
+                except Exception as e:
+                    logger.warning(f"⚠️ Could not read {gold_meta_path}: {e}")
+
             runs.append({
                 "run_id": run_dir.name,
                 "created_at": datetime.fromtimestamp(run_dir.stat().st_mtime).isoformat(),
@@ -960,6 +1111,7 @@ async def list_training_runs(model_type: str):
                 "has_config_snapshot": snapshot is not None,
                 "model_id": (snapshot.get("model") or {}).get("model_id") if snapshot else None,
                 "environment": snapshot.get("environment") if snapshot else None,
+                "architecture": gold_architecture,
             })
 
     return {"status": "success", "model_type": model_type, "runs": runs}
@@ -980,8 +1132,9 @@ async def start_training(model_type: str, request: TrainingStartRequest):
             "message": f"Unknown model type: {model_type}",
         })
 
-    # 1) Garde-fou: un seul run actif à la fois (contrainte Phase 3, step 1).
-    active = get_active_runner()
+    # 1) Garde-fou: un seul run actif à la fois PAR model_type (OI-11 fix —
+    # avant, ce garde-fou était global, tous types confondus).
+    active = get_active_runner(model_type)
     if active is not None and active.is_running():
         return JSONResponse(status_code=409, content={
             "status": "error",
@@ -989,20 +1142,22 @@ async def start_training(model_type: str, request: TrainingStartRequest):
             "active": active.status_dict(),
         })
 
-    # 1b) NOUVEAU Phase 2.1 — même garde-fou pour un sweep de Grid Search.
+    # 1b) NOUVEAU Phase 2.1 — même garde-fou pour un sweep de Grid Search,
+    # POUR CE model_type (OI-11 fix — avant, un sweep pour N'IMPORTE QUEL
+    # type bloquait un lancement normal pour N'IMPORTE QUEL AUTRE type).
     # Fenêtre de course réelle sans ce check: entre deux cellules d'un sweep,
     # get_active_runner() pointe vers la cellule PRÉCÉDENTE, déjà terminée
     # (is_running() == False) — le check ci-dessus la laisserait passer, un
-    # lancement normal pourrait alors voler le slot _ACTIVE_RUNNER juste avant
-    # que l'orchestrateur ne démarre sa cellule suivante, et les deux
+    # lancement normal pourrait alors voler le slot juste avant que
+    # l'orchestrateur ne démarre sa cellule suivante, et les deux
     # entreraient en collision sur le même GPU. sweep_is_active() vérifie le
     # THREAD du sweep, pas une cellule individuelle — couvre donc aussi cette
     # fenêtre entre cellules, pas seulement pendant qu'une cellule tourne.
-    if sweep_is_active():
+    if sweep_is_active(model_type):
         return JSONResponse(status_code=409, content={
             "status": "error",
             "message": "Un Grid Search est en cours. Arrête-le avant de lancer un training normal.",
-            "active_sweep": get_active_sweep().status_dict(),
+            "active_sweep": get_active_sweep(model_type).status_dict(),
         })
 
     # 2) ===== Phase 2: merge + validate + snapshot =====
@@ -1041,6 +1196,49 @@ async def start_training(model_type: str, request: TrainingStartRequest):
                        f"pour ce type d'abord, ou choisis un autre run dans le menu déroulant.",
         })
 
+    # NEW (2026-08-15): for TTS specifically, the Gold dataset's own recorded
+    # architecture (gold_metadata.json, written by process_tts_pipeline()) is
+    # the ONLY source of truth for which trainer this run_id is actually
+    # shaped for — SpeechT5's Gold columns (input_ids/labels/
+    # speaker_embeddings) and Chatterbox's (tgt_text_without_diacritization/
+    # audio) aren't interchangeable, so this can't be left to whatever
+    # tts_config.yaml's base default happens to say, or to
+    # ENVIRONMENT_PROFILES silently filling the gap with the wrong
+    # architecture's model_id (the bug this whole fix started from). Fails
+    # fast with a clear 400, same pattern as the missing-Gold-data check
+    # above, rather than a confusing KeyError deep inside a trainer.
+    request_overrides = dict(request.overrides or {})
+    if model_type == "tts":
+        gold_meta_path = dataset_gold_dir / "gold_metadata.json"
+        if not gold_meta_path.exists():
+            return JSONResponse(status_code=400, content={
+                "status": "error",
+                "message": f"Ce run Gold ({dataset_run_id!r}) n'a pas de gold_metadata.json "
+                           f"— architecture inconnue, impossible de choisir le bon trainer en "
+                           f"sécurité. Relance le Data Pipeline pour ce dataset (ce fichier "
+                           f"vient d'être ajouté — les runs plus anciens ne l'ont pas encore).",
+            })
+        try:
+            with open(gold_meta_path, encoding="utf-8") as f:
+                gold_architecture = json.load(f).get("architecture")
+        except Exception as e:
+            return JSONResponse(status_code=400, content={
+                "status": "error",
+                "message": f"gold_metadata.json illisible pour run_id={dataset_run_id!r}: {e}",
+            })
+
+        requested_architecture = (request_overrides.get("model") or {}).get("architecture")
+        if requested_architecture and requested_architecture != gold_architecture:
+            return JSONResponse(status_code=400, content={
+                "status": "error",
+                "message": f"Conflit: le run Gold {dataset_run_id!r} a été construit pour "
+                           f"architecture={gold_architecture!r}, mais la requête demande "
+                           f"architecture={requested_architecture!r}. Choisis un run Gold "
+                           f"construit pour l'architecture voulue, ou n'envoie pas d'override "
+                           f"model.architecture et laisse le Gold dataset trancher.",
+            })
+        request_overrides["model"] = {**(request_overrides.get("model") or {}), "architecture": gold_architecture}
+
     # NOUVEAU — identité propre à CE lancement, jamais réutilisée. Le format
     # reprend celui des run_id existants (horodatage + suffixe hex) avec un
     # infixe `_train_` pour qu'un simple `ls outputs/gold/{type}/` distingue
@@ -1048,7 +1246,7 @@ async def start_training(model_type: str, request: TrainingStartRequest):
     training_run_id = f"{model_type}_train_{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:6]}"
 
     try:
-        manager = ConfigManager(model_type, _CONFIG_MAP[model_type], request.overrides)
+        manager = ConfigManager(model_type, _CONFIG_MAP[model_type], request_overrides)
         manager.apply_environment(request.environment)
         if request.preset:
             manager.apply_preset(request.preset)
@@ -1070,12 +1268,12 @@ async def start_training(model_type: str, request: TrainingStartRequest):
         config=merged_config,
         source_gold_dir=str(dataset_gold_dir),  # <-- NOUVEAU: d'où lire train/val
     )
-    set_active_runner(runner)
+    set_active_runner(model_type, runner)
 
     try:
         runner.start()
     except Exception as exc:
-        set_active_runner(None)
+        set_active_runner(model_type, None)
         return JSONResponse(status_code=500, content={
             "status": "error",
             "message": f"Démarrage du thread impossible: {exc}",
@@ -1141,21 +1339,22 @@ async def grid_search_start(model_type: str, request: GridSearchStartRequest):
         })
 
     # Même paire de garde-fous que start_training(), dans le même ordre —
-    # un sweep ne doit démarrer ni pendant un training normal, ni pendant un
-    # AUTRE sweep déjà en cours (le singleton est global, pas par type — un
-    # seul GPU, §2).
-    active = get_active_runner()
+    # un sweep ne doit démarrer ni pendant un training normal POUR CE
+    # model_type, ni pendant un AUTRE sweep déjà en cours POUR CE model_type
+    # (OI-11 fix — avant, ces deux garde-fous étaient globaux, tous types
+    # confondus, un seul GPU au total supposé).
+    active = get_active_runner(model_type)
     if active is not None and active.is_running():
         return JSONResponse(status_code=409, content={
             "status": "error",
             "message": "Un entraînement est déjà en cours. Arrête-le avant de lancer un Grid Search.",
             "active": active.status_dict(),
         })
-    if sweep_is_active():
+    if sweep_is_active(model_type):
         return JSONResponse(status_code=409, content={
             "status": "error",
             "message": "Un autre Grid Search est déjà en cours.",
-            "active_sweep": get_active_sweep().status_dict(),
+            "active_sweep": get_active_sweep(model_type).status_dict(),
         })
 
     dataset_run_id = request.run_id
@@ -1187,12 +1386,12 @@ async def grid_search_start(model_type: str, request: GridSearchStartRequest):
         grid_axes=request.grid_axes,
         config_map=_CONFIG_MAP[model_type],
     )
-    set_active_sweep(sweep)
+    set_active_sweep(model_type, sweep)
 
     try:
         sweep.start()
     except Exception as exc:
-        set_active_sweep(None)
+        set_active_sweep(model_type, None)
         return JSONResponse(status_code=500, content={
             "status": "error", "message": f"Démarrage du sweep impossible: {exc}",
         })
@@ -1214,7 +1413,7 @@ async def grid_search_start(model_type: str, request: GridSearchStartRequest):
     # construction de ConfigManager) et ne garantit donc rien ici.
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
-        active = get_active_runner()
+        active = get_active_runner(model_type)
         if (active is not None and active.model_type == model_type) or sweep.status != STATUS_RUNNING:
             break
         await asyncio.sleep(0.05)
@@ -1235,7 +1434,7 @@ async def grid_search_status(model_type: str):
     """Polling — le frontend l'interroge pour savoir quand reconnecter son
     EventSource (voir note en tête de section) et pour peupler une barre de
     progression "cellule X / N"."""
-    sweep = get_active_sweep()
+    sweep = get_active_sweep(model_type)
     if sweep is None:
         return {"status": "success", "active": False}
     return {"status": "success", "active": True, **sweep.status_dict()}
@@ -1247,7 +1446,7 @@ async def grid_search_stop(model_type: str):
     différent du bouton "Stop Training" existant, qui arrête seulement la
     cellule en cours et laisse le sweep enchaîner sur la suivante. Les deux
     comportements sont volontaires, voir GridSearchRunner.stop()."""
-    sweep = get_active_sweep()
+    sweep = get_active_sweep(model_type)
     if sweep is None or not sweep.is_running():
         return JSONResponse(status_code=404, content={
             "status": "error", "message": "Aucun Grid Search actif.",
@@ -1259,14 +1458,16 @@ async def grid_search_stop(model_type: str):
 
 # NEW (Phase 6, 2026-08-08): Optuna routes — mirror Grid Search's exact
 # structure so the frontend can treat them symmetrically.
-_optuna_runner = None
-
-def _get_optuna_runner():
-    return _optuna_runner
-
-def _set_optuna_runner(runner):
-    global _optuna_runner
-    _optuna_runner = runner
+#
+# CHANGED (OI-11 fix): the original version had its OWN separate _optuna_runner
+# singleton here — a FOURTH global, un-keyed tracker, on top of the three
+# already fixed in training_runner.py/grid_search_runner.py. Same bug: an
+# Optuna sweep for ANY model_type would have blocked checking Optuna status
+# for ANY OTHER model_type. Removed entirely — Optuna now claims the SAME
+# shared "sweep" slot Grid Search uses (get_active_sweep()/set_active_sweep(),
+# keyed by model_type), since they're the same shape of thing: a multi-run
+# orchestrator that should block a single run OR the other sweep type for
+# its OWN model_type, without touching any other model_type at all.
 
 
 @app.post("/api/training/optuna/start/{model_type}")
@@ -1277,20 +1478,15 @@ async def optuna_start(model_type: str, request: OptunaStartRequest):
             "status": "error", "message": f"Unknown model type: {model_type}"
         })
 
-    active = get_active_runner()
+    active = get_active_runner(model_type)
     if active is not None and active.is_running():
         return JSONResponse(status_code=409, content={
             "status": "error", "message": "Un entraînement est déjà en cours.",
             "active": active.status_dict(),
         })
-    if sweep_is_active():
+    if sweep_is_active(model_type):
         return JSONResponse(status_code=409, content={
-            "status": "error", "message": "Un Grid Search est déjà en cours.",
-        })
-    existing = _get_optuna_runner()
-    if existing is not None and existing._thread and existing._thread.is_alive():
-        return JSONResponse(status_code=409, content={
-            "status": "error", "message": "Un sweep Optuna est déjà en cours.",
+            "status": "error", "message": "Un Grid Search ou un sweep Optuna est déjà en cours.",
         })
 
     dataset_gold_dir = Path("outputs") / "gold" / model_type / request.run_id
@@ -1320,19 +1516,19 @@ async def optuna_start(model_type: str, request: OptunaStartRequest):
         metric=request.metric,
         direction=request.direction,
     )
-    _set_optuna_runner(runner)
+    set_active_sweep(model_type, runner)
 
     try:
         runner.start()
     except Exception as exc:
-        _set_optuna_runner(None)
+        set_active_sweep(model_type, None)
         return JSONResponse(status_code=500, content={
             "status": "error", "message": f"Démarrage Optuna impossible: {exc}",
         })
 
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
-        if get_active_runner() is not None or not runner._thread.is_alive():
+        if get_active_runner(model_type) is not None or not runner._thread.is_alive():
             break
         await asyncio.sleep(0.05)
 
@@ -1354,7 +1550,7 @@ async def optuna_status(model_type: str):
     runner.crashed / last_trial_error explicitly, confirmed by a real
     crash on this exact endpoint during testing that silently showed
     "10/10 trials done" for a sweep that failed on trial 1."""
-    runner = _get_optuna_runner()
+    runner = get_active_sweep(model_type)
     if runner is None or not (runner._thread and runner._thread.is_alive()):
         return {
             "status": "success", "active": False,
@@ -1365,7 +1561,7 @@ async def optuna_status(model_type: str):
             "best_value": runner.best_value if runner else None,
         }
     completed = len(runner.results)
-    active_runner = get_active_runner()
+    active_runner = get_active_runner(model_type)
     return {
         "status": "success", "active": True,
         "sweep_id": runner.sweep_id,
@@ -1381,7 +1577,7 @@ async def optuna_status(model_type: str):
 
 @app.post("/api/training/optuna/stop/{model_type}")
 async def optuna_stop(model_type: str):
-    runner = _get_optuna_runner()
+    runner = get_active_sweep(model_type)
     if runner is None or not (runner._thread and runner._thread.is_alive()):
         return JSONResponse(status_code=404, content={
             "status": "error", "message": "Aucun sweep Optuna actif.",
@@ -1393,7 +1589,7 @@ async def optuna_stop(model_type: str):
 # --- utile pour débugger / polling de secours ---------------------------------
 @app.get("/api/training/status/{model_type}")
 async def training_status(model_type: str):
-    runner = get_active_runner()
+    runner = get_active_runner(model_type)
     if runner is None:
         return {"status": STATUS_IDLE, "is_running": False, "model_type": model_type}
     return runner.status_dict()
@@ -1429,8 +1625,8 @@ async def stream_training(model_type: str, request: Request):
     addEventListener('error', ...) séparément de addEventListener('log', ...).
     Dis-le-moi si tu préfères coller au "event: log" générique du roadmap.
     """
-    runner = get_active_runner()
-    if runner is None or runner.model_type != model_type:
+    runner = get_active_runner(model_type)
+    if runner is None:
         return JSONResponse(status_code=404, content={
             "status": "error",
             "message": f"Aucun entraînement actif pour '{model_type}'.",
@@ -1504,8 +1700,8 @@ async def stop_training(model_type: str):
     """Step 4. Ne fait QUE lever stop_event — TrainingProgressCallback.on_step_end
     (déjà dans training_runner.py depuis le Step 1) est ce qui traduit ça en
     control.should_training_stop = True côté HF Trainer, au step suivant."""
-    runner = get_active_runner()
-    if runner is None or runner.model_type != model_type:
+    runner = get_active_runner(model_type)
+    if runner is None:
         return JSONResponse(status_code=404, content={
             "status": "error",
             "message": f"Aucun entraînement actif pour '{model_type}'.",
@@ -1552,6 +1748,222 @@ def _parse_run_ids(run_ids: Optional[str]) -> list:
             seen.add(rid)
             out.append(rid)
     return out
+
+
+# === Executive Overview — real hardware/dataset/repo status (2026-08-20) ===
+#
+# Replaces overview.html's static mock. Three real data sources, no
+# invented numbers: torch.cuda + psutil + shutil.disk_usage for hardware;
+# a real, live directory walk for the repo tree (the mock's own tree had
+# wrong filenames — data_pipeline.py, trainer.py, training_args.yaml —
+# none of which exist; a live walk can't go stale the same way a
+# hardcoded one already had); and a real scan of outputs/gold/{type}/ for
+# dataset stats.
+#
+# Dataset scanning deliberately does NOT use
+# benchmark_service.discover_runs() — that function finds TRAINING RUN
+# artifacts (a training_result.json directly inside the folder). This
+# needs GOLD DATASETS instead (a train/ subdirectory) — the same
+# two-different-things-in-one-parent-folder distinction this project's
+# own docs already warn about. Filtering on "has a train/ subdir" is what
+# correctly tells the two apart here.
+#
+# Dropped from the original mock rather than faked: "UNIQUE INTENTS" (this
+# project isn't an intent classifier, the metric doesn't map to any of the
+# three real pipelines) and "AVG TOKEN LENGTH" (would need a real tokenizer
+# call per modality just for a dashboard number — real complexity for a
+# secondary stat). Replaced with train/val row counts and the dataset's own
+# build date instead — genuinely available, no invented precision.
+
+GOLD_ROOT = Path("outputs") / "gold"  # same constant/convention already
+                                        # established in training_runner.py
+                                        # and benchmark_service.py
+
+_REPO_TREE_EXCLUDE = {
+    "__pycache__", "node_modules", ".git", "venv", "venv-chatterbox",
+    ".pytest_cache", "outputs", "mlruns", "users_db.json",
+}
+
+
+def _get_hardware_stats() -> Dict[str, Any]:
+    stats: Dict[str, Any] = {}
+
+    # VRAM — gated on torch.cuda.is_available(), same defensive pattern
+    # base_engine.py already uses. Expect this to often show near-zero,
+    # not because it's broken but because STTEngine/LLMEngine only load on
+    # first real request (ensure_loaded()) — an honest "nothing resident
+    # right now" reading, not the mock's fixed, never-changing 57%.
+    try:
+        import torch
+        if torch.cuda.is_available():
+            total = torch.cuda.get_device_properties(0).total_memory
+            reserved = torch.cuda.memory_reserved(0)
+            stats["vram"] = {
+                "available": True,
+                "device_name": torch.cuda.get_device_properties(0).name,
+                "used_gb": round(reserved / 1e9, 2),
+                "total_gb": round(total / 1e9, 2),
+                "pct": round(100 * reserved / total, 1) if total else 0,
+            }
+        else:
+            stats["vram"] = {"available": False}
+    except Exception as e:  # noqa: BLE001
+        stats["vram"] = {"available": False, "error": str(e)}
+
+    # RAM — psutil. Already a real, working transitive dependency
+    # (accelerate pulls it in — confirmed via a real pip list this
+    # session) but not explicitly pinned in requirements.txt yet; worth
+    # adding in the same Phase 6 pinning pass as everything else (OI-15).
+    import psutil
+    vm = psutil.virtual_memory()
+    stats["ram"] = {
+        "used_gb": round((vm.total - vm.available) / 1e9, 2),
+        "total_gb": round(vm.total / 1e9, 2),
+        "pct": vm.percent,
+    }
+
+    # Disk — measured on the drive the project itself lives on: "how much
+    # room is left for more outputs/adapters" is the useful question here,
+    # not overall system disk in the abstract. Imported locally, same
+    # lazy-import convention as torch/psutil above, so this whole block
+    # stays self-contained and doesn't need a top-of-file import change.
+    import shutil
+    project_root = Path(__file__).resolve().parent.parent
+    du = shutil.disk_usage(str(project_root))
+    stats["disk"] = {
+        "used_gb": round((du.total - du.free) / 1e9, 2),
+        "total_gb": round(du.total / 1e9, 2),
+        "pct": round(100 * (du.total - du.free) / du.total, 1),
+    }
+
+    return stats
+
+
+def _get_dataset_summaries() -> List[Dict[str, Any]]:
+    """Most recently built Gold dataset per modality — real row counts,
+    real build timestamp, nothing invented. Returns found=False entries
+    for any modality with no Gold dataset built yet, rather than
+    fabricating one."""
+    summaries = []
+    for model_type in ("llm", "stt", "tts"):
+        type_root = GOLD_ROOT / model_type
+        if not type_root.is_dir():
+            summaries.append({"model_type": model_type, "found": False})
+            continue
+
+        # Only real Gold DATASETS (have train/), not training-run artifact
+        # folders (have training_result.json instead) — same folder, two
+        # different kinds of thing, per CLAUDE.md's own documented warning.
+        dataset_dirs = [d for d in type_root.iterdir() if d.is_dir() and (d / "train").is_dir()]
+        if not dataset_dirs:
+            summaries.append({"model_type": model_type, "found": False})
+            continue
+
+        latest = max(dataset_dirs, key=lambda d: d.stat().st_mtime)
+        entry: Dict[str, Any] = {
+            "model_type": model_type,
+            "found": True,
+            "run_id": latest.name,
+            "built_at": datetime.fromtimestamp(latest.stat().st_mtime).strftime("%Y-%m-%d %H:%M"),
+        }
+        try:
+            entry["train_rows"] = _count_rows_fast(latest / "train")
+            val_path = latest / "val"
+            if val_path.is_dir():
+                entry["val_rows"] = _count_rows_fast(val_path)
+                total = entry["train_rows"] + entry["val_rows"]
+                entry["split_pct"] = round(100 * entry["train_rows"] / total, 1) if total else None
+            else:
+                entry["val_rows"] = None
+                entry["split_pct"] = None
+        except Exception as e:  # noqa: BLE001
+            entry["error"] = f"Dataset found but couldn't be read: {e}"
+        summaries.append(entry)
+    return summaries
+
+
+def _count_rows_fast(split_dir: Path) -> int:
+    """Row count without a full load_from_disk() — confirmed via direct
+    testing: ~0.0003-0.0007s here vs. the multi-second real cost observed
+    in production for STT's 11,065-row dataset (visible as a real
+    "Loading dataset from disk: 22/22" progress bar on every single
+    Executive Overview page load otherwise — cost that scales with
+    dataset size, on a tab that's supposed to load fast).
+
+    Reads state.json's own _data_files list (present in every real
+    save_to_disk() output, confirmed by direct inspection, not assumed)
+    to find each shard, then reads each shard's row count directly via
+    pyarrow — the actual Arrow data itself isn't touched, just its
+    metadata. Confirmed correct against both a single-shard and a
+    real multi-shard (3 shards) save.
+
+    Falls back to the original, slower load_from_disk() if anything
+    about this fast path doesn't hold (a version difference in how
+    state.json is structured, a dataset saved by an older/different
+    tool) — this must never be the thing that makes a real dataset
+    fail to report its size, just the thing that makes it fast when
+    the fast path is available."""
+    import json
+    try:
+        import pyarrow as pa
+        state_path = split_dir / "state.json"
+        if not state_path.is_file():
+            raise FileNotFoundError("no state.json — not this dataset format")
+        with open(state_path, encoding="utf-8") as f:
+            state = json.load(f)
+        total = 0
+        for file_entry in state.get("_data_files", []):
+            arrow_path = split_dir / file_entry["filename"]
+            with pa.memory_map(str(arrow_path), "r") as source:
+                total += pa.ipc.open_stream(source).read_all().num_rows
+        return total
+    except Exception:  # noqa: BLE001 — deliberately broad: ANY failure in the
+                          # fast path falls back, never breaks the page.
+        from datasets import load_from_disk
+        return len(load_from_disk(str(split_dir)))
+
+
+def _get_repo_tree(root: Path, max_depth: int = 2) -> Dict[str, Any]:
+    """Real, live directory walk — replaces the mock's hardcoded tree,
+    which had wrong filenames (data_pipeline.py, trainer.py,
+    training_args.yaml — none exist) and can't go stale the same way,
+    since it's re-walked on every request rather than written once."""
+    def walk(path: Path, depth: int) -> Dict[str, Any]:
+        node: Dict[str, Any] = {"name": path.name or str(path), "type": "dir", "children": []}
+        if depth > max_depth:
+            return node
+        try:
+            entries = sorted(path.iterdir(), key=lambda p: (p.is_file(), p.name.lower()))
+        except OSError:
+            return node
+        for entry in entries:
+            if entry.name.startswith(".") or entry.name in _REPO_TREE_EXCLUDE:
+                continue
+            if entry.is_dir():
+                node["children"].append(walk(entry, depth + 1))
+            else:
+                node["children"].append({"name": entry.name, "type": "file"})
+        return node
+
+    return walk(root, 0)
+
+
+@app.get("/api/system/overview")
+async def system_overview():
+    """Powers the Executive Overview tab — real hardware, real dataset
+    stats, real repo tree. Single combined endpoint (not three separate
+    calls) since all three panels load together on tab-open — one round
+    trip, not three."""
+    try:
+        project_root = Path(__file__).resolve().parent.parent
+        return {
+            "status": "success",
+            "hardware": _get_hardware_stats(),
+            "datasets": _get_dataset_summaries(),
+            "repo_tree": _get_repo_tree(project_root, max_depth=2),
+        }
+    except Exception as e:  # noqa: BLE001
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
 
 
 @app.get("/api/benchmarking/runs/{model_type}")
@@ -1663,7 +2075,7 @@ async def deploy_model(model_type: str, request: DeployRequest):
 
     try:
         result = deployment_service.deploy_run(model_type, request.run_id)
-    except (ValueError, FileNotFoundError) as e:
+    except (ValueError, FileNotFoundError, RuntimeError) as e:
         return JSONResponse(status_code=400, content={"status": "error", "message": str(e)})
     except Exception as e:  # noqa: BLE001
         logger.error(f"❌ Deploy error ({model_type}): {e}")

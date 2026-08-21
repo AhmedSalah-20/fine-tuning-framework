@@ -1,34 +1,120 @@
 # tts_service/requirements.txt
+# Ooredoo AI Framework — Python dependencies for venv-chatterbox
+# (SEPARATE from the main venv's requirements.txt — do not merge these files
+# or install this one into the main venv, or vice versa. See that file's own
+# header for the full torch-version conflict this split exists to avoid.)
 #
-# For venv-chatterbox SPECIFICALLY — not the main project venv, not the
-# root requirements.txt. This is a genuinely separate deployable unit now
-# (§5.6, 2026-08-07) — matches the microservice pattern of each service
-# owning its own dependency list, same reasoning as running it as its own
-# FastAPI app instead of importing it into the main one.
+# Last verified working: 2026-08-19. Python 3.12 / Windows / NVIDIA GTX 1050
+# (Pascal, cc 6.1) — confirmed CPU-only for actual inference/training on
+# this hardware; the GPU is real but too small even for Chatterbox
+# inference alone (CLAUDE.md's own zero-shot-baseline finding, well before
+# this file existed).
 #
-# torch>=2.6.0 is chatterbox-tts's own real requirement — not re-pinned to
-# an exact version here, to avoid conflicting with whatever exact patch
-# version is already proven working in venv-chatterbox (the real,
-# confirmed-via-Kaggle-bug-log version is torch==2.6.0 — see CLAUDE.md
-# §10 P5.0's bug #1 for exactly why that specific version, not a newer
-# one, matters).
+# WHAT THIS VENV IS FOR: running tts_service/app.py (the standalone TTS
+# microservice) and src/trainers/chatterbox_sweep.py (standalone
+# single/Grid Search/Optuna training, CLAUDE.md §7.15) — nothing else.
+# It does NOT run backend/app.py, and never should — that's the main venv's
+# job, on torch==2.5.1, a version this venv is deliberately incompatible
+# with.
 #
-# ⚠️ CHANGED (2026-08-07): fastapi/uvicorn were originally pinned to match
-# the main project's exact versions, purely out of habit — nothing
-# actually requires these two separate environments to match. That pin
-# was a REAL blocker: chatterbox-tts pulls in gradio==6.8.0 (its own
-# bundled demo UI), which requires fastapi>=0.115.2 — a direct conflict
-# with fastapi==0.104.1, confirmed via a real ResolutionImpossible error.
-# Left unpinned here so pip resolves whatever's actually compatible with
-# chatterbox-tts's real dependency tree, rather than fighting it again.
-# python-multipart removed entirely — this service takes a plain JSON
-# body (SynthesizeRequest), never a multipart file upload, so it was
-# never actually needed here (unlike the main app's STT endpoint, which
-# genuinely does need it for UploadFile).
+# ⚠️ This file did not exist before 2026-08-19. Everything below is
+# reconstructed from real, confirmed installs and crashes across this
+# project's actual debugging history, not written speculatively — but
+# several entries genuinely don't have an exact version independently
+# confirmed FOR THIS VENV within this project's own history (marked below,
+# same honesty convention the main requirements.txt already uses for
+# datasets' own floor). Run `pip freeze` in the real venv-chatterbox and
+# tighten any floor below to the real installed number once confirmed —
+# don't assume the floor alone is precise.
+# ============================================================================
 
+# --- Core: PyTorch + chatterbox-tts -----------------------------------------
+# ⚠️ EXACT VERSION CONFIRMED — real, repeated crash history if this drifts.
+# chatterbox-tts needs torch>=2.6.0; 2.6.0 exactly is the version this
+# project actually tested against and fixed every downstream issue for
+# (the torch._dynamo ABI mismatch that first forced this pin, the
+# setuptools/perth break that followed from it — see below). A later
+# 2.6.x point release MIGHT be fine but hasn't been tested here — don't
+# assume it without checking.
+torch==2.6.0
+
+# ⚠️ EXACT VERSION CONFIRMED — every real attribute name, method signature,
+# and dataclass field chatterbox_trainer.py relies on was confirmed via
+# direct inspect.getsource() against this exact installed version, not
+# guessed from documentation. A newer release may have renamed or
+# restructured internals (T3's own module path, prepare_conditionals()'s
+# signature, etc.) — re-verify against the real installed source before
+# bumping this, the same way the original implementation did.
 chatterbox-tts==0.1.7
-fastapi
-uvicorn
-soundfile==0.12.1
-peft>=0.12.0
+
+# ⚠️ CONFIRMED — chatterbox-tts's own dependency chain (via `perth`) breaks
+# under newer setuptools/pkg_resources. Real, observed fix: pin below 81.
+setuptools<81
+
+# --- Numerics ----------------------------------------------------------------
+# ⚠️ CONFIRMED — pinned together deliberately, not independently: a real
+# numpy/pandas ABI mismatch surfaced only when they drifted apart, not from
+# either version being wrong in isolation.
+numpy==1.26.4
+pandas<3.0
+
+# --- Data loading --------------------------------------------------------
+# ⚠️ CONFIRMED, and deliberately NOT capped below 5.0 — unlike the main
+# venv, which stays on an older datasets to match transformers==4.44.2's
+# own era. chatterbox_trainer.py's own code already anticipates and
+# specifically works around datasets>=5.0's hard torchcodec requirement
+# for audio decoding (cast_column("audio", Audio(decode=False)) +
+# librosa directly, bypassing datasets' own decode path entirely) — so
+# the newer major version this floor allows is the TESTED path here, not
+# an accident to pin around. Resolved to 5.0.1 on a real, fresh install
+# this session.
+datasets>=5.0.0
+
+# --- Adapter loading -------------------------------------------------------
+# ⚠️ VERSION NOT INDEPENDENTLY CONFIRMED, but a real, hard floor is known:
+# must be new enough to recognize an `alora_invocation_tokens` field in a
+# real trained adapter's config — confirmed indirectly but solidly: the
+# SAME adapter failed to load in the main venv's peft==0.12.0 with
+# `LoraConfig.__init__() got an unexpected keyword argument
+# 'alora_invocation_tokens'`, and loaded cleanly (no missing-keys warning)
+# in this venv. Run `pip show peft` in the real venv-chatterbox and pin
+# the exact number here once confirmed — don't leave this unpinned longer
+# than necessary given it's already caused one real, confusing crash from
+# the opposite direction (too-old peft in the wrong venv).
+peft>=0.13.0
+
+# --- Audio -----------------------------------------------------------------
+# ⚠️ CONFIRMED used directly (chatterbox_trainer.py's _load_audio_at_16k()
+# and _resolve_wav_path(), tts_service/app.py's own WAV writing) — exact
+# version not independently confirmed for this venv specifically.
+librosa
+soundfile
+
+# --- Web service (tts_service/app.py) ---------------------------------------
+# ⚠️ CONFIRMED used directly (tts_service/app.py: FastAPI + uvicorn app,
+# `import yaml` for configs/inference_config.yaml) — versions below match
+# the main venv's own pins for consistency, not independently verified
+# against this specific venv. If tts_service/app.py fails to start with a
+# FastAPI/uvicorn-related error, check these first rather than assuming
+# they're identical to the main venv by default.
+fastapi==0.104.1
+uvicorn==0.24.0
 PyYAML==6.0.1
+
+# --- Optional: only needed for chatterbox_sweep.py --mode optuna -----------
+# ⚠️ NOT YET CONFIRMED INSTALLED in the real venv-chatterbox as of writing —
+# only --mode single has actually been run for real here so far (§7.15).
+# --mode grid needs nothing extra beyond the above; --mode optuna will
+# raise a clear ImportError naming this package if it's missing when
+# first tried. Same version as the main venv's own optuna, for consistency.
+optuna==3.6.1
+
+# ============================================================================
+# NOT included here, deliberately: ruamel.yaml. It was installed into this
+# venv by accident during a real mix-up this session (meant for the main
+# venv instead) and is genuinely unused by anything in venv-chatterbox —
+# tts_service/app.py uses plain PyYAML, chatterbox_sweep.py doesn't touch
+# YAML at all. Harmless if still present from that accident, but not a
+# real dependency — don't reinstall it here if a future clean rebuild
+# leaves it out.
+# ============================================================================

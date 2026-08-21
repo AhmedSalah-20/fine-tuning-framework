@@ -88,19 +88,42 @@ LORA_PRESETS: dict[str, dict[str, dict[str, Any]]] = {
         },
     },
     "tts": {
-        # UPDATED 2026-08-XX — ChatterboxTrainer is real now, not a
-        # placeholder (a Kaggle run trained successfully, loss 5.25→4.84
-        # over 4 steps). That run used r=16 with all four confirmed target
-        # modules (q/k/v/o_proj), not this narrower preset specifically —
-        # this "conservative" one (r=8, q/v only) is a real, legitimate,
-        # even-lighter LoRA scope, same shape as STT's own conservative
-        # preset, but hasn't itself been run yet. Missing k_proj/o_proj
-        # isn't a bug — just narrower than what was tested tonight.
-        "conservative": {
-            "label": "Conservative",
-            "lora_r": 8,
-            "lora_alpha": 16,
-            "target_modules": ["q_proj", "v_proj"],
+        # NESTED BY ARCHITECTURE (2026-08-15) — "tts" now covers two real
+        # trainers (Chatterbox, SpeechT5), each with its own attention
+        # module naming and its own proven-or-untested LoRA scope. A single
+        # shared preset can't serve both once SpeechT5 exists to actually
+        # disagree with Chatterbox's choices (see AVAILABLE_TARGET_MODULES
+        # below for the concrete naming collision this avoids: o_proj vs
+        # out_proj). The original note below still applies to BOTH
+        # sub-entries as written.
+        "chatterbox": {
+            # UPDATED 2026-08-XX — ChatterboxTrainer is real now, not a
+            # placeholder (a Kaggle run trained successfully, loss
+            # 5.25→4.84 over 4 steps). That run used r=16 with all four
+            # confirmed target modules (q/k/v/o_proj), not this narrower
+            # preset specifically — this "conservative" one (r=8, q/v only)
+            # is a real, legitimate, even-lighter LoRA scope, same shape as
+            # STT's own conservative preset, but hasn't itself been run
+            # yet. Missing k_proj/o_proj isn't a bug — just narrower than
+            # what was tested tonight.
+            "conservative": {
+                "label": "Conservative",
+                "lora_r": 8,
+                "lora_alpha": 16,
+                "target_modules": ["q_proj", "v_proj"],
+            },
+        },
+        "speecht5": {
+            # NEW (2026-08-15) — matches the local smoke-test LoRA config
+            # already exercised this session (r=8, q/v only), not guessed.
+            # No "proven Kaggle-scale" preset yet for the same reason
+            # nothing else about SpeechT5 is marked proven yet (OI-34).
+            "conservative": {
+                "label": "Conservative",
+                "lora_r": 8,
+                "lora_alpha": 16,
+                "target_modules": ["q_proj", "v_proj"],
+            },
         },
     },
 }
@@ -118,24 +141,41 @@ LORA_PRESETS: dict[str, dict[str, dict[str, Any]]] = {
 # TTS: confirmed correct for Chatterbox (2026-08-XX) — ChatterboxTrainer.
 # _lora_task_type() also returns None (T3 isn't a standard PEFT task type
 # either, same situation Whisper was in), and a real Kaggle run trained
-# successfully with this value. Nothing to fix here today.
+# successfully with this value.
 #
-# ⚠️ NEW STRUCTURAL GAP, not urgent yet: this dict has ONE slot per
-# pipeline_type, but "tts" now covers two different architectures
-# (Chatterbox, and eventually SpeechT5 — model.architecture in
-# tts_config.yaml routes between them). Chatterbox needs None here.
-# SpeechT5 trains through a standard transformers.Seq2SeqTrainer (§5.7) —
-# plausible it needs a real task_type instead of None once it's built, and
-# there's nowhere for a second TTS value to live without the two
-# architectures silently overwriting each other's entry. Real fix: nest
-# this by architecture too, matching why model.architecture exists in the
-# first place. Not needed until SpeechT5Trainer is actually implemented —
-# flagging now so it isn't rediscovered the hard way later.
-LORA_TASK_TYPE: dict[str, Optional[str]] = {
+# NESTED BY ARCHITECTURE (2026-08-15) — the structural gap flagged below
+# (kept for the history) predicted exactly this moment: SpeechT5Trainer is
+# real now, not hypothetical. Checked its actual _lora_task_type()
+# directly rather than assume the old flat None still covers both — it
+# also returns None (same generic-PeftModel reasoning as Whisper and
+# Chatterbox), so nesting doesn't change today's resolved value for
+# either architecture. What it does is stop a future change to either
+# trainer's task_type from silently overwriting the other's entry, which
+# was the real risk this whole time, not the current value.
+# [ORIGINAL NOTE] this dict used to have ONE slot per pipeline_type, but
+# "tts" covers two different architectures (Chatterbox, and SpeechT5 —
+# model.architecture in tts_config.yaml routes between them), with
+# nowhere for a second TTS value to live without the two silently
+# overwriting each other's entry.
+LORA_TASK_TYPE: dict[str, Any] = {
     "llm": "CAUSAL_LM",
     "stt": None,
-    "tts": None,
+    "tts": {"chatterbox": None, "speecht5": None},
 }
+
+
+def resolve_tts_architecture_entry(entry: Any, architecture: str, default: Any = None) -> Any:
+    """The four TTS-relevant tables in this module (LORA_PRESETS["tts"],
+    LORA_TASK_TYPE["tts"], ENVIRONMENT_PROFILES["tts"],
+    AVAILABLE_TARGET_MODULES["tts"]) are all nested one level deeper by
+    architecture ("chatterbox" | "speecht5") — this is the one shared
+    lookup for all four, so there's a single place to change if a third
+    TTS architecture is ever added. Non-dict entries (llm/stt, which
+    aren't nested this way) pass through unchanged — callers only apply
+    this when pipeline_type == "tts"."""
+    if not isinstance(entry, dict):
+        return entry
+    return entry.get(architecture, default)
 
 # ---------------------------------------------------------------------------
 # Environment profiles (§8 local-vs-Kaggle, formalized per §6 Phase 2 roadmap).
@@ -157,24 +197,51 @@ ENVIRONMENT_PROFILES: dict[str, dict[str, dict[str, Any]]] = {
                    "gradient_accumulation_steps": 8, "max_samples": None, "use_4bit": True},
     },
     "tts": {
-        # FIXED 2026-08-XX — this profile still said facebook/mms-tts-ara
-        # (batch sizes 2/8) and was missed in the sweep that updated
-        # everywhere else during the MMS-removal pivot (§10 P5.1). Two real
-        # problems, not just staleness: MMS is the model that got DELETED
-        # from this project for a licence conflict, and batch sizes of 2/8
-        # directly contradict ChatterboxTrainer.train()'s hard requirement
-        # of exactly 1 (_prepare_batch() only handles batch_size=1, raises
-        # otherwise) — a real launch through /api/training/start/tts with
-        # environment=local or =kaggle and no explicit batch-size override
-        # would have crashed immediately on this. Both fixed to match the
-        # real, Kaggle-proven run (2026-08-XX, loss 5.25→4.84 over 4 steps).
-        # Same model both environments on purpose — Chatterbox Multilingual
-        # is small enough that local/kaggle mainly differ in how much of the
-        # dataset gets pulled (max_samples), not in model choice.
-        "local": {"model_id": "ResembleAI/chatterbox", "per_device_train_batch_size": 1,
-                  "gradient_accumulation_steps": 8, "max_samples": 200, "use_4bit": False},
-        "kaggle": {"model_id": "ResembleAI/chatterbox", "per_device_train_batch_size": 1,
-                   "gradient_accumulation_steps": 8, "max_samples": None, "use_4bit": False},
+        # NESTED BY ARCHITECTURE (2026-08-15) — this whole profile was
+        # Chatterbox-only. Confirmed real, not just theoretical, by reading
+        # apply_environment() itself: it injects model_id from here
+        # whenever a request doesn't explicitly override it, which for TTS
+        # meant EVERY UI-launched training got "ResembleAI/chatterbox" —
+        # including a SpeechT5 run — since TRAINING_SCHEMA.tts (script.js)
+        # has no model: section to send an override from in the first
+        # place. Override precedence (§6.1) is exactly why this stayed
+        # invisible: a profile silently filling a gap looks identical to a
+        # profile silently filling the WRONG gap.
+        "chatterbox": {
+            # FIXED 2026-08-XX — this profile still said facebook/mms-tts-ara
+            # (batch sizes 2/8) and was missed in the sweep that updated
+            # everywhere else during the MMS-removal pivot (§10 P5.1). Two
+            # real problems, not just staleness: MMS is the model that got
+            # DELETED from this project for a licence conflict, and batch
+            # sizes of 2/8 directly contradict ChatterboxTrainer.train()'s
+            # hard requirement of exactly 1 (_prepare_batch() only handles
+            # batch_size=1, raises otherwise) — a real launch through
+            # /api/training/start/tts with environment=local or =kaggle and
+            # no explicit batch-size override would have crashed immediately
+            # on this. Both fixed to match the real, Kaggle-proven run
+            # (2026-08-XX, loss 5.25→4.84 over 4 steps). Same model both
+            # environments on purpose — Chatterbox Multilingual is small
+            # enough that local/kaggle mainly differ in how much of the
+            # dataset gets pulled (max_samples), not in model choice.
+            "local": {"model_id": "ResembleAI/chatterbox", "per_device_train_batch_size": 1,
+                      "gradient_accumulation_steps": 8, "max_samples": 200, "use_4bit": False},
+            "kaggle": {"model_id": "ResembleAI/chatterbox", "per_device_train_batch_size": 1,
+                       "gradient_accumulation_steps": 8, "max_samples": None, "use_4bit": False},
+        },
+        "speecht5": {
+            # NEW (2026-08-15) — "local" matches the small local smoke-test
+            # config already exercised this session (not guessed).
+            # "kaggle" is a reasoned scale-up (bigger batch, no max_samples
+            # cap) — NOT yet run for real, same "not confirmed" status as
+            # everything else about SpeechT5 (OI-34). Unlike Chatterbox,
+            # SpeechT5 has no hard batch_size=1 requirement — real
+            # Seq2SeqTrainer, normal batching — so these numbers are a
+            # starting point to tune, not a constraint like Chatterbox's.
+            "local": {"model_id": "microsoft/speecht5_tts", "per_device_train_batch_size": 2,
+                      "gradient_accumulation_steps": 4, "max_samples": 20, "use_4bit": False},
+            "kaggle": {"model_id": "microsoft/speecht5_tts", "per_device_train_batch_size": 8,
+                       "gradient_accumulation_steps": 2, "max_samples": None, "use_4bit": False},
+        },
     },
 }
 
@@ -226,11 +293,25 @@ def build_quantization_config_from_dict(peft_cfg: dict, bf16: bool = False):
 # twice: Whisper's attention output projection is named "out_proj", not
 # "o_proj" like LLaMA/Qwen-family models — a naming detail that's easy to
 # silently get wrong if the frontend maintains its own copy.
+#
+# TTS nested by architecture for the exact same reason (2026-08-15): T3
+# (Chatterbox, Llama-style) uses "o_proj"; SpeechT5's attention uses
+# "out_proj" — confirmed by direct inspection of transformers' own
+# modeling_speecht5.py (SpeechT5Attention.__init__), not assumed from the
+# Whisper precedent above. The old flat ["q_proj", "v_proj"] was
+# accidentally safe for both only because it happened to omit the one name
+# that differs — which also meant neither architecture could offer its
+# actually-proven full set through the UI (Chatterbox's real Kaggle run
+# used q/k/v/o_proj). Nesting fixes the collision AND the artificial
+# ceiling in one move.
 # ---------------------------------------------------------------------------
-AVAILABLE_TARGET_MODULES: dict[str, list[str]] = {
+AVAILABLE_TARGET_MODULES: dict[str, Any] = {
     "llm": ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
     "stt": ["q_proj", "k_proj", "v_proj", "out_proj"],
-    "tts": ["q_proj", "v_proj"],
+    "tts": {
+        "chatterbox": ["q_proj", "k_proj", "v_proj", "o_proj"],
+        "speecht5": ["q_proj", "k_proj", "v_proj", "out_proj"],
+    },
 }
 
 
@@ -297,8 +378,16 @@ class ConfigManager:
         unconditionally overwrite peft: with the preset's fixed values, so
         editing rank/alpha manually after picking a preset had zero effect —
         flagged as a gotcha several turns ago, now has the fix to match.
+
+        UPDATED 2026-08-15 — for pipeline_type=="tts", LORA_PRESETS["tts"] is
+        nested by architecture (model.architecture); resolved via
+        resolve_tts_architecture_entry() before doing anything else, so a
+        "conservative" lookup can't accidentally return the other
+        architecture's preset.
         """
         presets = LORA_PRESETS.get(self.pipeline_type, {})
+        if self.pipeline_type == "tts":
+            presets = resolve_tts_architecture_entry(presets, self._tts_architecture(), {})
         if preset_name not in presets:
             raise KeyError(
                 f"Unknown preset {preset_name!r} for {self.pipeline_type}. "
@@ -327,8 +416,16 @@ class ConfigManager:
         apply_preset() below (already flagged, now fixed the same way):
         environment/preset should only supply a value when the request
         didn't provide one, not overwrite one that's already there.
+
+        UPDATED 2026-08-15 — for pipeline_type=="tts", ENVIRONMENT_PROFILES
+        ["tts"] is nested by architecture; resolved before use, same as
+        apply_preset() below. This is the actual fix for the confirmed bug
+        where every UI-launched TTS training got "ResembleAI/chatterbox" as
+        model_id regardless of which architecture was actually intended.
         """
         profiles = ENVIRONMENT_PROFILES.get(self.pipeline_type, {})
+        if self.pipeline_type == "tts":
+            profiles = resolve_tts_architecture_entry(profiles, self._tts_architecture(), {})
         if environment not in profiles:
             raise KeyError(f"Unknown environment {environment!r}. Available: {list(profiles.keys())}")
         profile = profiles[environment]
@@ -353,11 +450,30 @@ class ConfigManager:
         self._environment = environment
         return self
 
+    def _tts_architecture(self) -> str:
+        """Which TTS architecture this instance's merged config resolves to
+        — read from model.architecture the same way tts_pipeline.py's
+        gold() does (`... or "chatterbox"`), so a config that never
+        mentions architecture at all still resolves consistently with
+        whatever the pipeline stage would have done, not a second,
+        independently-drifting default."""
+        return (self.merged().get("model", {}) or {}).get("architecture") or "chatterbox"
+
     def build_lora_config(self):
         """Constructs and returns a REAL peft.LoraConfig. If the UI sent a bad
         rank/target_modules combo, this raises here — before any model download
-        or training attempt."""
+        or training attempt.
+
+        UPDATED 2026-08-15 — for pipeline_type=="tts", LORA_TASK_TYPE["tts"]
+        is nested by architecture; resolved before use. Currently a no-op
+        in practice (both architectures resolve to None today — confirmed
+        by reading speecht5_trainer.py's _lora_task_type() directly), but
+        stops that from being silently assumed if either trainer's
+        requirement ever changes.
+        """
         task_type = LORA_TASK_TYPE.get(self.pipeline_type)
+        if self.pipeline_type == "tts":
+            task_type = resolve_tts_architecture_entry(task_type, self._tts_architecture())
         return build_lora_config_from_dict(self.merged()["peft"], task_type=task_type)
 
     def build_quantization_config(self):
