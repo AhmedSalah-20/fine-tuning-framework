@@ -43,6 +43,18 @@ jobs:
       - name: Install requirements.txt
         run: pip install --no-cache-dir -r requirements.txt
 
+      # starlette's TestClient (used by the smoke test below) needs this
+      # separate package under the newer starlette this project moved to
+      # (see requirements.txt's own fastapi/starlette comment) — a real,
+      # test-only dependency, not something the app itself needs, so it
+      # doesn't belong in requirements.txt. Found by this exact CI job
+      # actually failing on GitHub's infrastructure with "The
+      # starlette.testclient module requires the httpx2 package to be
+      # installed" — not caught locally because httpx2 was already
+      # installed by hand while developing this same check.
+      - name: Install httpx2 (test-only, for TestClient)
+        run: pip install --no-cache-dir httpx2
+
       # Catches the exact class of bug that slipped through silently on
       # 2026-08-22 — a broken import or a route-registration error fails
       # this step immediately instead of being discovered by a human.

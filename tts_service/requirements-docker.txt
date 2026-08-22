@@ -12,9 +12,18 @@
 # NOT pinned to 0.104.1 here. That pin was never a genuine tts_service/app.py
 # requirement (see that file's own comment) and breaks on a real, fresh
 # install — chatterbox-tts pulls in gradio, which needs fastapi>=0.115.2.
-# Matches the main app's own now-current fastapi/starlette pair
-# (requirements.txt) for consistency, not independently re-verified against
-# this specific image beyond a version-compatibility check.
+#
+# ⚠️ CHANGED — fastapi/starlette are deliberately left UNPINNED here, not
+# matched to the main app's own fastapi==0.141.1/starlette==1.6.0 pair. Real,
+# confirmed conflict on a real `docker build` (not guessed): gradio==6.8.0
+# (chatterbox-tts's own dependency) requires starlette<1.0, directly
+# incompatible with 1.6.0 — a genuine ResolutionImpossible, not a style
+# choice. This service has no real reason to match the main app's pins
+# anyway: tts_service/app.py never uses TemplateResponse (the one thing that
+# actually forced the main app's starlette bump in the first place, see
+# CLAUDE.md's own regression writeup) — it's pure FastAPI/StreamingResponse/
+# JSONResponse, which works fine on whatever compatible fastapi/starlette
+# pip's resolver settles on to satisfy gradio's own real constraint.
 
 chatterbox-tts==0.1.7
 setuptools<81
@@ -26,7 +35,6 @@ peft>=0.13.0
 librosa
 soundfile
 
-fastapi==0.141.1
-starlette==1.6.0
+fastapi
 uvicorn==0.24.0
 PyYAML==6.0.1
