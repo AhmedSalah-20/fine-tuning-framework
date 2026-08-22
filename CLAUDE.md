@@ -34,7 +34,7 @@
 | **4** | Benchmarking | ✅ Complete, hardware-verified |
 | **4.5** | LLM Local Validation | 🟢 Verification complete — 1 quality item (OI-4) deferred, non-blocking |
 | **5** | Voice Chatbot / TTS | ✅ **Complete.** Both TTS architectures individually proven — Chatterbox (Kaggle training, §7.7; local Grid Search/Optuna tooling built and interface-reachable, §7.15) and SpeechT5 (local single/Grid Search/Optuna, all three proven twice independently after a real data-loss recovery, §7.14). Voice Chatbot itself confirmed working end-to-end for real — mic → STT → LLM → TTS → spoken reply, real trained adapters throughout, §7.16. `tts_engine.py` and `voice_session.py` (both listed in the original roadmap) turned out unnecessary — the real, evolved architecture uses `tts_client.py` (a thin HTTP client, not a resident engine) and frontend-side orchestration instead; see §7.16 for why. Real, open quality gaps remain (LLM small-model drift, Chatterbox's own repetition-safety-net firing early — OI-47) but the integration itself is done. |
-| **6** | Polish (Docker, CI, pinning, README) | 🟢 Docker + CI added 2026-08-22 (real `Dockerfile`s for both services + `docker-compose.yml` + a GitHub Actions smoke-test/build workflow — not yet validated with a real `docker build`, no Docker installed locally; first real proof is CI's own run on GitHub's infrastructure). Pinning (OI-15/OI-39) effectively done. README done (OI-19). Optuna + MLflow genuinely done (not scaffolding). DeepSpeed/FSDP wired, real multi-GPU validation still pending (OI-29) — expected to happen on the receiving team's own hardware, not locally. Remaining real gap: no automated `pytest` suite. |
+| **6** | Polish (Docker, CI, pinning, README) | 🟢 Docker + CI added and validated 2026-08-22 — real `Dockerfile`s for both services + `docker-compose.yml` + a GitHub Actions smoke-test/build workflow, confirmed via a real CI run on GitHub's own infrastructure (no Docker installed locally). First run found two genuine bugs (a missing `httpx2` test dependency; a `fastapi`/`starlette` pin conflicting with `chatterbox-tts`'s own `gradio` dependency) — both fixed, re-run confirmed all three jobs passing cleanly. Pinning (OI-15/OI-39) effectively done. README done (OI-19). Optuna + MLflow genuinely done (not scaffolding). DeepSpeed/FSDP wired, real multi-GPU validation still pending (OI-29) — expected to happen on the receiving team's own hardware, not locally. Remaining real gap: no automated `pytest` suite. |
 | **New** | Benchmarking→Deploy connection | ✅ Complete and proven live — real Deploy button, real Active Model panel |
 | **New** | Training concurrency (OI-11) | ✅ Closed — one registry keyed by `(kind, model_type)`, proven via simultaneous STT+LLM launch |
 | — | Kaggle scale-up | 🟢 **STT: real large-v3 result exists (WER 0.4838) but the file itself was lost to OI-38 — re-running now.** LLM: full-data manual result stands (`eval_loss=0.543`); Optuna sweep chain fully debugged and proven (OI-33 effectively closed), 4-trial/800-step re-run in progress. |
@@ -1938,6 +1938,23 @@ pushed and `docker-build-app`/`docker-build-tts` run for real on GitHub's own in
 (which does have Docker). Everything else (package names, install order, health-check
 endpoints `/api/health` and `/health`, `PROJECT_ROOT`'s path resolution, `TTS_SERVICE_URL`'s
 real env var name) was confirmed by reading the actual source, not guessed.
+
+**That first real run found two genuine bugs, both fixed the same session:** (1) the smoke
+test's `TestClient` failed with `RuntimeError: The starlette.testclient module requires the
+httpx2 package to be installed` — a real, previously-undetected gap, since `httpx2` had
+already been installed by hand locally while developing the check, masking that
+`requirements.txt` never declares it; fixed by adding it as an explicit, test-only install
+step in the workflow. (2) `tts_service/Dockerfile`'s build failed with a real
+`ResolutionImpossible`: `tts_service/requirements-docker.txt` had pinned `fastapi==0.141.1`/
+`starlette==1.6.0` to match the main app's own versions, but `gradio` (a real, transitive
+dependency of `chatterbox-tts`) requires `starlette<1.0` — directly incompatible with 1.6.0.
+Root-caused correctly: `tts_service/app.py` never uses `TemplateResponse` (the one thing that
+actually forced the main app's starlette bump), so there was no real reason to match versions
+at all — fixed by leaving `fastapi`/`starlette` unpinned in that file, letting pip resolve
+whatever satisfies `gradio`'s real constraint. **Re-verified with a second real CI run after
+both fixes: all three jobs (`docker-build-app`, `docker-build-tts`, `smoke-import`) passed
+cleanly.** Phase 6's Docker/CI item is now genuinely closed, not just written and hoped to
+work.
 
 **Pinning (OI-15, OI-39) — effectively done**, not still "next": `transformers`, `peft`,
 `trl`, `accelerate` were already exact-pinned before this session; `datasets` and
