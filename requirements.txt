@@ -61,8 +61,14 @@ werkzeug==3.1.8
 # tts_service) with no line here at all. Only worked because huggingface_hub/
 # datasets/etc. happen to pull it in transitively — never guaranteed by any
 # one of them specifically, unlike pydantic (fastapi's own hard dependency,
-# left implicit deliberately). Version confirmed installed via pip show.
-requests==2.32.3
+# left implicit deliberately).
+# ⚠️ CHANGED (2026-08-22): 2.32.3 -> 2.34.2 — Dependabot Moderate alert
+# GHSA-9hjg-9r4m-mvj7, a real .netrc credential leak via a crafted redirect
+# URL, fixed in 2.32.4+. Not obviously reachable today (tts_client.py only
+# ever calls the local tts_service, never an external URL), but cheap and
+# safe to fix regardless — verified with `pip check` and a real import of
+# both backend.app and tts_client after the bump.
+requests==2.34.2
 
 # --- PyTorch / CUDA — NOT INSTALLED FROM THIS FILE -------------------------
 # ⚠️ torch / torchvision / torchaudio are DELIBERATELY NOT PINNED HERE.

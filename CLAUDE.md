@@ -86,7 +86,7 @@ closed item lives in §7 — this list is deliberately short, not a second copy 
 | ID | What | Where | Detail |
 |---|---|---|---|
 | **OI-4** | Loss computed on system prompt + user turns, not just the assistant reply — most gradient signal goes into memorizing a constant string. Fix: `DataCollatorForCompletionOnlyLM`. Quality issue, not a crash — real training runs cleanly without it. | `llm_trainer.py` | §10 P4.5 |
-| **OI-6** | STT→LLM normalization mismatch, unverified — STT's inference output and the LLM's training text may not share the same normalization. Needs a hands-on comparison. | `stt_pipeline.py` → `llm_pipeline.py` | §10 P5 |
+| **OI-6** | 🔴 Confirmed real (2026-08-22), not just "unverified" anymore — see §7.20. `stt_config.yaml` trains Whisper's labels with `remove_punctuation: true` + `lowercase: true` (both real, shipped defaults), so the model learns to *produce* flattened, unpunctuated, lowercased text — `stt_engine.py`'s live `transcribe()` does zero normalization of its own (`.strip()` only), so whatever the model emits goes straight to the LLM. The LLM's own fine-tuning data (`chatml_darja.json`) was never punctuation-stripped or lowercased — a direct sample: 71.9% of its 6,048 user turns contain real punctuation (mostly `؟`), and its domain-specific offer-lookup turns lean on real uppercase Latin product codes (`TOURISTESIM2026`, `BIGBONUS`) that STT's `lowercase: true` would flatten to `touristesim2026` if spoken aloud. Real train/inference distribution mismatch, not theoretical — every voice turn that reaches the LLM without the user manually editing the transcript is out-of-distribution relative to what the LLM was actually fine-tuned on. | `stt_config.yaml`, `stt_engine.py` → `llm_pipeline.py` | §7.20 |
 | **OI-21** | `val_size` clamp fixed for LLM and TTS; **`stt_pipeline.split()` still unaudited** for the same unclamped pattern. Hasn't bitten because STT smoke tests always use larger slices. | `stt_pipeline.py` | §7.6 |
 | **OI-22** | `ENVIRONMENT_PROFILES["llm"]["local"]["max_samples"]: 200` likely dead — `apply_environment()` only runs in the training path, not the Data Pipeline path. Not confirmed by reading the function directly. Practical effect: set `max_samples` in the Data Pipeline UI directly, don't rely on the profile. | `config_manager.py` | §6.1 |
 | **OI-23** | Grid Search stall + a `batch_size=-3` crash, both hit once under messy overlapping-request conditions, neither reproduced after a clean restart. `config_manager.py`'s `apply_environment()`/`apply_preset()` is the prime suspect, unread. Confirmed not-reproduced, not confirmed fixed. | `config_manager.py` (suspected) | §7.5 |
@@ -1529,6 +1529,51 @@ ran a real test directly against `deployment_service.deploy_run()` — an unknow
 config file was confirmed byte-identical before and after the whole test. Genuinely closed, not
 just documented as closed.
 
+## §7.20 OI-6 confirmed real: STT training normalization vs. LLM training normalization (2026-08-22)
+
+**The question OI-6 had left open since §0.3's original register**: does STT's live transcription
+output actually match the text style the LLM was fine-tuned on? Checked both sides directly
+rather than assuming either way.
+
+**STT side — what the model was actually trained to produce, and what inference actually does
+with it:** `configs/stt_config.yaml` (the real, shipped config, not just a code default) sets
+`remove_punctuation: true` and `lowercase: true`. `stt_pipeline.py`'s `_clean_text_batch()`
+applies both to every training label via regex (stripping `,?.!-;:"%""،؟؛`) before lowercasing
+— so the Whisper model's own training target was always flattened text, and it learns to
+produce that shape at inference by extension. `src/inference/stt_engine.py`'s live
+`transcribe()` does *zero* normalization of its own — `text.strip()` only — so whatever the
+model emits (already flattened by what it learned) goes straight to the LLM unchanged.
+
+**LLM side — what the fine-tuning data actually looked like:** `llm_pipeline.py`'s
+`extract_messages()` applies only `fix_encoding()` (mojibake repair) — no punctuation removal,
+no lowercasing, ever. Checked `data/llm/chatml_darja.json` directly, not assumed: **71.9% of
+its 6,048 user turns (4,347/6,048) contain real punctuation**, overwhelmingly the Arabic
+question mark `؟`. A random 15-sample pull (seed 42) confirms real, natural Darija punctuation
+throughout — quoted phrases (`'الميحاض'`), a mix of question and statement turns, and a
+domain-specific offer-lookup block (588 "شنو معنى..." definition turns, ~568 telecom
+offer-lookup turns across Ooredoo/Orange/Tunisie Telecom) carrying real uppercase Latin product
+codes verbatim — `TOURISTESIM2026`, `BIGBONUS`, `HADRANET`, `Plus Plus v24`, `Orange Hadrez 42`.
+
+**The real, confirmed mismatch**: if a user speaks one of these product codes into the Voice
+Chatbot's mic, STT's `lowercase: true` training target means the model has learned to transcribe
+it as `touristesim2026`, not `TOURISTESIM2026` — and the LLM has only ever seen the real,
+capitalized form during fine-tuning. Same for punctuation: every voice-originated question
+reaching the LLM arrives with no `؟`, while the LLM's own training data marks nearly three
+quarters of its questions with one. This is a real train/inference distribution shift on the
+LLM's input side, not a theoretical one — it only doesn't bite today because `script.js`'s own
+design already inserts a human review step between STT and LLM (record → transcribed text
+shown for the user to review/edit → only then sent), so a user who notices and fixes the
+casing/punctuation manually sidesteps it. It would bite immediately if that manual review step
+were ever removed in favor of a fully-automatic mic-to-reply pipeline.
+
+**Not fixed this session — recording the finding, not a code change.** The right fix depends on
+a real product decision this project hasn't made yet: either turn STT's `remove_punctuation`/
+`lowercase` off (risking real Whisper WER regression on lower-resource Darija, unverified either
+way) or add a normalization pass between STT output and the LLM prompt (restoring `؟` after
+question-like transcripts, title-casing recognized product codes) — the second is more
+surgical but needs a real product-code list to match against, which doesn't exist as a
+standalone artifact yet (only implicitly, inside `chatml_darja.json`'s own text).
+
 ---
 
 # §8 Security / correctness notes
@@ -2240,3 +2285,44 @@ Dated index only — full mechanism for any entry lives in §7 or §0.3, not rep
   session, so this never touches git at all). Verified for real, not assumed:
   `check_password_hash()` confirms both new passwords authenticate against their new hashes,
   and confirms the old leaked value (`asas290920`) no longer works against either account.
+- **2026-08-22 (continued) — GitHub Dependabot: 27 open Moderate/Low alerts, triaged the same
+  way as the High batch.** One real, cheap fix applied; the rest fall into the same
+  already-established "not reachable under this project's actual usage" or "real but needs a
+  deliberately-deferred larger version jump" buckets:
+  - **`requests==2.32.3` (real fix applied)** — `GHSA-9hjg-9r4m-mvj7`, a real `.netrc`
+    credential leak via a crafted redirect URL, fixed in `2.32.4+`. Not obviously reachable
+    today (`tts_client.py` only ever calls the local `tts_service`, never an external URL),
+    but cheap and safe to fix regardless. Bumped to `2.34.2`, verified with `pip check` and a
+    real import of both `backend.app` and `tts_client.py` afterward.
+  - **`mlflow` (no new action, same reasoning as the Critical/High batches)** — model-registry
+    enumeration, gateway-secret enumeration, an AJAX-endpoint auth bypass, stored XSS in the
+    web UI, and a deterministic dataset-digest collision issue. All in mlflow's *server*/
+    *web UI* components this project never runs.
+  - **`transformers==4.44.2` (no version bump, real but deliberately deferred)** — a dense
+    cluster of ReDoS (catastrophic-backtracking regex) alerts spread across
+    `get_configuration_file()`, `get_imports()`, `MarianTokenizer`, `DonutProcessor`, the
+    (TensorFlow-only) `AdamWeightDecay` optimizer, and others, plus one "username injection"
+    input-validation alert. Checked what's actually reachable: this project never touches
+    Marian, Donut, or the TF optimizer at all (Whisper/Qwen2.5/SpeechT5/Chatterbox only) — dead
+    code paths regardless of version. `get_configuration_file()`/`get_imports()` genuinely run
+    on every `from_pretrained()` call, but exploiting the ReDoS needs a maliciously-crafted
+    config/import file, and `model_id` is only ever set by an authenticated Administrateur/
+    MLOps Engineer pointing at known repos — same trusted-operator boundary as
+    `trust_remote_code`. The real fix (`get_configuration_file` needs `4.51.0+`) isn't a fresh
+    problem either — `requirements.txt`'s own upgrade notes already flagged `transformers >=
+    4.51` as a known-future step for Qwen3 support, not attempted yet for the same reason as
+    the mlflow 3.x and transformers 5.x rejections: a real, multi-package re-verification
+    (`trl`/`accelerate`/`peft`/Qwen2 compatibility) this session didn't have room for.
+  - **`torch` (no version bump, real but deliberately deferred — all in `tts_service/
+    requirements.txt`)** — a cluster of real memory-corruption/DoS advisories in
+    `torch.nn.utils.rnn.unpack_sequence`/`pad_packed_sequence`, `torch.jit.script`,
+    `torch.lstm_cell`, tuple handling, and quantized-module initialization. Real CVEs, but
+    every one needs either a maliciously crafted tensor/checkpoint already reaching those
+    functions, or local code execution already achieved — this service only ever loads its own
+    trained adapters, run by a trusted local operator, not arbitrary uploaded tensors. The real
+    fixed version (`2.9.1`, per `unpack_sequence`'s own advisory) is a big jump from the pinned
+    `2.6.0` — `2.6.0` isn't an arbitrary floor here, it's the exact version `chatterbox-tts`
+    needed to resolve the original torch-version conflict that justified `venv-chatterbox`
+    existing at all (§7.15, §7.7 bug #1). Bumping it needs real Pascal-GPU (GTX 1050, cc 6.1)
+    compatibility testing before trusting it, not a blind version chase — deliberately not
+    attempted this session, same class of decision as the other version-jump rejections above.
