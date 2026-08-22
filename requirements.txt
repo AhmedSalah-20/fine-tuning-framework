@@ -27,9 +27,30 @@
 # ============================================================================
 
 # --- Web layer -------------------------------------------------------------
-fastapi==0.104.1
+# ⚠️ CHANGED (2026-08-22): fastapi bumped 0.104.1 -> 0.141.1 (pulling
+# starlette 0.27.0 -> 1.6.0) and python-multipart bumped 0.0.6 -> 0.0.32.
+# Real reason, not a preemptive bump: GitHub Dependabot flagged python-
+# multipart==0.0.6 for two genuinely reachable High-severity CPU-DoS bugs —
+# GHSA-pp6c-gr5w-3c5g (unbounded multipart part headers, fixed 0.0.27) and
+# GHSA-5rvq-cxj2-64vf (quadratic-time querystring parsing, fixed 0.0.30).
+# Both are reachable here: /api/stt/transcribe and the new
+# /api/inference-test/stt/{run_id} route both accept real multipart file
+# uploads from any authenticated user (either role), so this isn't a
+# theoretical server-only issue like most of the mlflow alerts below.
+# python-multipart >=0.0.14 renamed its import namespace (multipart ->
+# python_multipart); fastapi==0.104.1's starlette==0.27.0 only knows the old
+# name, so python-multipart alone can't be bumped without fastapi too.
+# `pip install --upgrade "fastapi>=0.115,<1.0" "python-multipart>=0.0.30"`
+# resolved cleanly against the already-installed pydantic==2.13.4 (no
+# separate pydantic v1->v2 migration needed, that had already happened).
+# Verified for real, not assumed: `backend.app` imports cleanly, a real
+# multipart POST to /api/stt/transcribe via FastAPI's TestClient is parsed
+# correctly end-to-end (reaches librosa.load, doesn't fail at the form-
+# parsing layer), and a real `uvicorn` boot serves GET /dashboard -> 200.
+fastapi==0.141.1
+starlette==1.6.0
 uvicorn==0.24.0
-python-multipart==0.0.6
+python-multipart==0.0.32
 # werkzeug: was already installed and in real, active use (backend/app.py's
 # generate_password_hash/check_password_hash, OI-14) but absent from this
 # file — same "file behind venv" failure shape as optuna/mlflow/ruamel.yaml

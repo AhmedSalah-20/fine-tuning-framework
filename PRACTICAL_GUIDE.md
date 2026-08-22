@@ -13,9 +13,9 @@ Two roles, chosen at login:
 
 - **Administrateur** — everything: user management, plus every MLOps Engineer capability below.
 - **MLOps Engineer** — everything below except user management: Data Pipeline, LoRA &
-  Quantization, Active Training, Benchmarking, Voice Chatbot, Executive Overview. This guide
-  covers those tabs — an Administrateur account sees the identical workflow for all of them,
-  plus its own separate User Management panel.
+  Quantization, Active Training, Inference Test, Benchmarking, Voice Chatbot, Executive
+  Overview. This guide covers those tabs — an Administrateur account sees the identical
+  workflow for all of them, plus its own separate User Management panel.
 
 ---
 
@@ -72,7 +72,34 @@ automatically.
 Both write real, individually-comparable results — head to Benchmarking next to actually look
 at them.
 
-## 3. Compare results and deploy — Benchmarking tab
+## 3. Test a specific run — Inference Test tab
+
+Try a run's real output right after training finishes, before deciding whether it's worth
+deploying — deliberately separate from Benchmarking's Deploy button (step 4, below), which
+changes the shared model every other tab (Voice Chatbot included) actually uses. Testing a run
+here never touches that shared deployment.
+
+1. **Modalité** — LLM, STT, or TTS.
+2. **Run à tester** — pick any completed, eligible run from the list — same eligibility rule
+   Benchmarking uses (a real training run with a real saved adapter on disk).
+3. **Input** — a message for LLM, a mic recording for STT, or text for TTS — then **Run Test**.
+4. **Result** — the real model output (text, transcript, or playable audio), plus a
+   *resolved* line showing exactly which base model and adapter path actually got used. This
+   matters more than it looks: a run's adapter may have been trained against a different base
+   model than whatever `inference_config.yaml` currently defaults to (e.g. a Kaggle-scale 7B
+   LLM adapter vs. the small local stand-in) — this line is how you confirm the right one
+   loaded, not a guess.
+
+⚠️ Each test loads a fresh copy of the model, runs it once, and releases it — it never touches
+the Voice Chatbot's already-loaded, currently-deployed model, and it's forced to run on CPU
+specifically so it can't compete for GPU memory with whatever's already running. Expect it to
+be slower than the Voice Chatbot's own replies for exactly that reason.
+
+⚠️ Testing is refused (a clear message, not a silent failure) while a real training run or
+sweep is active for that same modality — same GPU, same conflict Active Training already
+guards against.
+
+## 4. Compare results and deploy — Benchmarking tab
 
 1. **Modalité** — pick LLM, STT, or TTS.
 2. **Afficher** — "Runs comparables" (only ones with real, executed training steps) or
@@ -104,7 +131,7 @@ If TTS output suddenly sounds off or `tts_service` won't start after a deploy, c
 adapter trained for the architecture you expect — and restart `tts_service` if you just
 deployed a new Chatterbox run.
 
-## 4. Try it — Voice Chatbot tab
+## 5. Try it — Voice Chatbot tab
 
 The actual demo: speak (mic button) or type, and get a real reply, spoken back.
 
@@ -120,7 +147,7 @@ The actual demo: speak (mic button) or type, and get a real reply, spoken back.
 reply on CPU (Chatterbox doesn't fit this project's target local GPU even for inference, so it
 runs on CPU locally). Expected, not a bug — a spinner shows while it works.
 
-## 5. Check the platform's own health — Executive Overview tab
+## 6. Check the platform's own health — Executive Overview tab
 
 Real, live numbers, not a mockup: current VRAM/RAM/disk usage, the most recently built Gold
 dataset per modality (row counts, split, build date), and a live view of the actual repository
@@ -193,6 +220,11 @@ correct in the editor without having actually persisted to disk. To confirm one 
 other, open the browser's DevTools Console (F12) and type the name of the function you just
 added or edited, with no parentheses, and press Enter — it will print the function's real,
 currently-running content, which tells you definitively whether your edit actually landed.
+
+**Inference Test says "Un entraînement est en cours..." / "Un Grid Search est en cours..." and refuses to run.**
+Not a bug — a real training run or sweep is currently using the GPU for that same modality.
+Same conflict Active Training already guards against; wait for it to finish (or stop it) before
+testing.
 
 **A `GET /favicon.ico 404` line in the server log.**
 Not an error, not related to anything in this project — browsers request this automatically

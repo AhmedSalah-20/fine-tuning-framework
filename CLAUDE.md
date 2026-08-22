@@ -2145,3 +2145,54 @@ Dated index only — full mechanism for any entry lives in §7 or §0.3, not rep
   back via `MlflowClient`): behaves identically to 2.13.2, zero code changes needed. Not
   confirmed whether 2.22.5 specifically closes all 8 alerts (would need each alert's own
   "fixed in" version, not accessible from here) — a real, honest gap, not glossed over.
+- **2026-08-22 (continued) — GitHub Dependabot: 33 High-severity alerts, triaged into three
+  groups.** No `gh` CLI in this environment; the user pasted the filtered "High" list from
+  GitHub's UI (30 open at the time). Grouped by root package, not fixed one-by-one:
+  - **`python-multipart==0.0.6` (real fix applied)** — ~9 of the 30 alerts, all in this one
+    package: `GHSA-pp6c-gr5w-3c5g` (unbounded multipart part-header CPU DoS, fixed 0.0.27),
+    `GHSA-5rvq-cxj2-64vf`/`GHSA-6jv3-5f52-599m` (quadratic-time querystring parsing + `;`
+    param-smuggling, fixed 0.0.30), plus several more in the same package. Unlike most of the
+    mlflow alerts below, **this one is genuinely reachable** — `/api/stt/transcribe` and the
+    new `/api/inference-test/stt/{run_id}` both parse real `multipart/form-data` uploads from
+    any authenticated user (either role), so a slow/malicious upload really could tie up a
+    worker. Fixed for real: `python-multipart` bumped to `0.0.32` (latest). Its `>=0.0.14`
+    namespace rename (`multipart` → `python_multipart`) meant `fastapi==0.104.1`'s
+    `starlette==0.27.0` couldn't parse form data at all with a bare bump — had to go together:
+    `fastapi` → `0.141.1`, `starlette` pinned explicitly at `1.6.0` (was transitive before).
+    Resolved cleanly against the already-installed `pydantic==2.13.4` (no v1→v2 migration
+    needed — already on v2). Verified for real, not assumed: `backend.app` imports cleanly,
+    `pip check` reports no broken requirements anywhere in the venv, a real multipart POST to
+    `/api/stt/transcribe` via FastAPI's `TestClient` parses correctly end-to-end (reaches
+    `librosa.load`, doesn't fail at the form-parsing layer — the only error is the fake WAV
+    bytes not being real audio, which is expected), and a real `uvicorn` boot serves
+    `GET /dashboard` → `200`. See `requirements.txt`'s own comment for the full record.
+  - **`mlflow` (no new action — same reasoning as the 8 critical alerts, above)** — the
+    large majority of the remaining High alerts (SSRF, unauthenticated trace/artifact-upload
+    endpoints, tar-traversal arbitrary file write, insecure temp-file permissions, DNS
+    rebinding, command injection in `sagemaker/__init__.py`, etc.) are — same as the critical
+    batch — all in mlflow's *server* components (`mlflow server`/tracking-server HTTP API/
+    artifact proxy). This project only ever calls the local client API
+    (`log_params`/`log_metrics`/`start_run`) writing straight to `mlruns/`; `mlflow
+    server`/`ui`/`gateway` is never started. Already bumped to `2.22.5` for the critical
+    batch — no further version chase attempted here, since (a) most of these alerts don't
+    list a fixed line below mlflow's still-unreleased-as-tested 3.x (which broke the
+    filesystem backend outright, see above) and (b) none are reachable under this project's
+    actual usage regardless of version. Accepted as documented, out-of-threat-model risk,
+    same as the critical batch — not silently ignored.
+  - **`transformers==4.44.2` (no version bump — reasoned, not deferred)** — three "Deserialization
+    of Untrusted Data" alerts, one LightGlue model-loading RCE, one general "vulnerable to
+    remote code execution." Checked two things directly before deciding, not assumed: (1)
+    grepped the whole `src/` tree for `resume_from_checkpoint`/`torch.load` — zero matches, so
+    the specific `Trainer._load_rng_state()` unsafe-`torch.load` CVE (`GHSA-69w3-r845-3855`,
+    fixed only in `5.0.0rc3+`, a pre-release major-version jump) isn't reachable here — this
+    project's trainers never resume from a checkpoint. (2) LightGlue is a vision keypoint-
+    matching model; this project has no vision/image-matching pipeline at all — dead code path,
+    not reachable regardless of version. The one *real*, already-accepted risk this doesn't
+    touch: `configs/llm_config.yaml`'s `trust_remote_code: true` (default, `llm_trainer.py`
+    line 74) is arbitrary-code-execution-by-design — needed for Qwen2.5's own custom modeling
+    code — but `model_id` is only ever set by an authenticated Administrateur/MLOps Engineer
+    (never end-user input), same trusted-operator boundary as everything else in this app. A
+    version bump doesn't change that risk either way; a `transformers==5.x` jump is a separate,
+    larger, deliberately-not-attempted change (same class of decision as the mlflow 3.x
+    rejection — `trl==0.9.6`/`accelerate==0.32.1`/`peft==0.12.0`/Qwen2 support would all need
+    re-verifying together, not attempted this session).

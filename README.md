@@ -22,6 +22,9 @@ and **MLOps Engineer** (everything below except user management).
   for all three modalities.
 - **Benchmarking** — compare completed runs side by side on real metrics (loss, WER, adapter
   size, training time), and deploy the winner with one click.
+- **Inference Test** — try a specific completed run's own adapter directly, right after
+  training finishes, before deciding whether it's worth deploying — deliberately separate from
+  the Voice Chatbot's currently-deployed model, which this never touches.
 - **Voice Chatbot** — a real, working demo of the trained pipeline end to end: speak or type →
   Whisper transcribes → the fine-tuned LLM replies → the fine-tuned TTS model speaks the reply
   back, in the browser.
