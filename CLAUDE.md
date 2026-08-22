@@ -2059,3 +2059,60 @@ Dated index only — full mechanism for any entry lives in §7 or §0.3, not rep
   code) — the gap between those two produced a real, confusing intermediate state (new tabs
   visible, every one of them 403'ing) before the restart, now confirmed fully resolved live by
   the account owner.
+- **2026-08-22 (continued) — new feature: Inference Test, per the internship supervisor's
+  request.** A page to try a SPECIFIC completed run's own adapter directly, right after
+  training finishes — deliberately separate from Benchmarking's Deploy button, which changes
+  the shared `configs/inference_config.yaml` the Voice Chatbot's resident engines read.
+  Available to both roles (unconditional include in `index.html`, same pattern as Executive
+  Overview/Voice Chatbot). Planned via `EnterPlanMode` given the real scope (8 files, a new
+  service module, a `tts_service` refactor) — an Explore pass confirmed exact function
+  signatures first, then a Plan agent designed the concrete file-by-file approach before any
+  code was written.
+
+  **Design, in short:** every test builds a fresh, throwaway model instance server-side, runs
+  one call, and releases it — never touches the resident `stt_engine`/`llm_engine`/
+  `speecht5_engine`/`tts_client` instances or `inference_config.yaml`, so a test can never
+  disturb an active Voice Chatbot session or silently change what's deployed. A real,
+  proactive correctness fix baked into the design: every test reads the tested run's own
+  `adapter_config.json -> base_model_name_or_path` (PEFT's own standard field) and uses THAT
+  as the base model, not `inference_config.yaml`'s hardcoded local-safe default — the exact
+  gap `backend/app.py`'s own comment on `llm_engine`'s construction already warned about (a
+  real adapter may have been trained against a different base model than the local stand-in).
+  Shown on screen for every test, not just used silently.
+
+  **New:** `src/inference/inference_test_service.py` — the shared logic (GPU-busy guard reusing
+  `get_active_runner`/`sweep_is_active`, the `adapter_config.json` read, server-side
+  re-validation via `benchmark_service.load_run()`, build/run/release per modality).
+  `frontend/templates/components/inference_test.html` — new page, `benchmarking.html`'s
+  established scoped-CSS convention (`it-` prefix). **Changed:** `speecht5_engine.py` gained a
+  `model_id` override (the one place this project's inference engines were inconsistent —
+  STT/LLM already had it) — necessary, not cosmetic: without it, testing a SpeechT5 run trained
+  against a non-default base model would silently misload. `tts_service/app.py`'s
+  `_ensure_loaded()` had its inlined model-building logic extracted into a parameterized
+  `_build_chatterbox_instance()`, called both by `_ensure_loaded()` (the resident singleton,
+  behavior unchanged) and a new `POST /test` endpoint (a throwaway instance from an arbitrary
+  adapter_path) — refactor-then-reuse, not a second copy of the same logic. `tts_client.py`
+  gained a matching `test_synthesize()`. `backend/app.py` gained three new routes (one per
+  modality — STT needs `multipart/form-data`, matching the existing live-inference routes'
+  own precedent of not sharing one generic route), all gated by `require_any_role`.
+
+  **Real, honest limit on how much of this got tested locally**: only one real, eligible run
+  exists on this machine right now — the SpeechT5 TTS adapter (`tts_train_20260820_162150_
+  a75fb7`, §7.14) — no local LLM/STT adapters exist at all (OI-2.1-class gap, unrelated to
+  this feature). So the LLM/STT *code paths* are verified by direct reading, syntax checks, and
+  real negative-path tests (bogus `run_id` → 400, unauthenticated → 401, GPU-busy guard
+  correctly passes when idle) — not by a real successful inference call, which needs a real
+  adapter this project doesn't currently have. The TTS/SpeechT5 path, by contrast, got a
+  genuinely complete real test: a full request through the actual HTTP layer (`POST
+  /api/inference-test/tts/{run_id}`, a temporary uvicorn instance on a spare port, not the
+  live server) produced real audio (59KB), the run's own `architecture.json` correctly
+  overrode a deliberately-wrong default passed in to prove the routing logic (not just that it
+  happened to pick the right default), the real `base_model_id` was correctly read from the
+  adapter's own `adapter_config.json`, and the file landed at the exact expected
+  `frontend/static/generated_audio/test_{run_id}_{uuid}.wav` path. The `tts_service` refactor
+  was separately regression-checked: restarting it against the current (SpeechT5) adapter
+  still produces the identical, byte-for-byte OI-46 refusal message as before the refactor —
+  confirming `_build_chatterbox_instance()` preserved the architecture-check logic intact.
+  The Chatterbox `POST /test` path itself is unverified against real hardware — needs a real
+  Chatterbox adapter downloaded locally first (still blocked on the Kaggle Grid Search in
+  progress, §0.2), and a manual browser click-through for all three modalities is still owed.

@@ -35,6 +35,13 @@ python-multipart==0.0.6
 # file — same "file behind venv" failure shape as optuna/mlflow/ruamel.yaml
 # above. Version pinned to what was actually confirmed installed (2026-08-21).
 werkzeug==3.1.8
+# requests: same failure shape again, found the same way (2026-08-22) — a
+# real, direct import (src/inference/tts_client.py's HTTP calls to
+# tts_service) with no line here at all. Only worked because huggingface_hub/
+# datasets/etc. happen to pull it in transitively — never guaranteed by any
+# one of them specifically, unlike pydantic (fastapi's own hard dependency,
+# left implicit deliberately). Version confirmed installed via pip show.
+requests==2.32.3
 
 # --- PyTorch / CUDA — NOT INSTALLED FROM THIS FILE -------------------------
 # ⚠️ torch / torchvision / torchaudio are DELIBERATELY NOT PINNED HERE.

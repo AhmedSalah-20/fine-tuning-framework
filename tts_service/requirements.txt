@@ -97,6 +97,23 @@ soundfile
 # against this specific venv. If tts_service/app.py fails to start with a
 # FastAPI/uvicorn-related error, check these first rather than assuming
 # they're identical to the main venv by default.
+#
+# ⚠️ REAL, NEWLY-DISCOVERED RISK (2026-08-22, confirmed on Kaggle with this
+# EXACT chatterbox-tts version, not theoretical): chatterbox-tts==0.1.7 pulls
+# in gradio==6.8.0, which hard-requires fastapi>=0.115.2 — directly
+# conflicting with fastapi==0.104.1 pinned below. A genuinely fresh
+# `pip install -r tts_service/requirements.txt` on an empty venv would very
+# likely hit a real pip ResolutionImpossible here (confirmed hitting exactly
+# this shape of conflict installing the same chatterbox-tts version for
+# Kaggle training — see requirements-chatterbox-kaggle.txt's own header for
+# the full mechanism). This venv currently works locally only because it
+# wasn't rebuilt from scratch recently enough to hit it — NOT because the
+# conflict doesn't apply here. If this venv is ever rebuilt from a clean
+# state, expect this to fail, and either: loosen this file's fastapi pin to
+# whatever gradio actually needs (fastapi==0.104.1 was never confirmed as a
+# genuine tts_service/app.py requirement, just whatever was installed at the
+# time), or install chatterbox-tts and fastapi in two separate pip calls the
+# same way requirements-chatterbox-kaggle.txt now documents.
 fastapi==0.104.1
 uvicorn==0.24.0
 PyYAML==6.0.1
