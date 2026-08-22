@@ -325,6 +325,21 @@ class STTTrainer(BaseTrainer):
             save_steps=train_cfg["save_steps"],
             logging_steps=train_cfg["logging_steps"],
             predict_with_generate=True,
+            # FIXED (2026-08-22) — real, live Kaggle bug: this project never
+            # sets report_to here (llm_trainer.py already does, correctly).
+            # transformers.Trainer defaults report_to to "all" when unset,
+            # auto-detecting every installed reporting integration —
+            # including wandb, preinstalled on Kaggle. With no WANDB_API_KEY
+            # set, it blocks training entirely on an interactive
+            # "wandb: Enter your choice:" prompt. Harmless (if annoying)
+            # for an interactive session someone can type an answer into,
+            # but fatal for a real `Save & Run All (Commit)` batch run —
+            # nobody is there to answer it, so the whole job just hangs
+            # until Kaggle kills it, burning the session's quota for
+            # nothing. This project already has its own real, working SSE
+            # event stream (TrainingProgressCallback/push()) for progress
+            # reporting — no reporting integration is ever wanted here.
+            report_to="none",
             load_best_model_at_end=True,
             metric_for_best_model="wer",
             greater_is_better=False,
