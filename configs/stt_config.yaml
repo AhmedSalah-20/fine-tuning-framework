@@ -22,8 +22,20 @@ dataset:
   clipping_threshold: 0.99
   clipping_ratio_limit: 0.01
 # Text cleaning
-  lowercase: true
-  remove_punctuation: true
+  # ⚠️ CHANGED (2026-08-22, OI-6): both flipped false -> was true. Real,
+  # confirmed mismatch (CLAUDE.md §7.20): training Whisper's labels flattened
+  # (no punctuation, lowercased) meant the model learned to transcribe
+  # flattened text, but the LLM's own fine-tuning data (chatml_darja.json)
+  # was never flattened -- 71.9% of its user turns carry real punctuation
+  # (mostly ؟), and real product codes like "TOURISTESIM2026" only ever
+  # appear uppercase. Every voice turn reaching the LLM was out-of-
+  # distribution relative to what it was actually fine-tuned on. Keeping
+  # STT's training target closer to natural text closes that gap directly,
+  # with no new LLM training or repair-pass code needed. Unverified so far
+  # whether this costs real WER -- test locally before the next Kaggle-scale
+  # STT run, same "prove it small first" workflow this project always uses.
+  lowercase: false
+  remove_punctuation: false
   clean_regex: '[,\?\.\!\-\;\:\"\%“”]'
 
   # JDID (Point 4): fix_encoding — corrige le mojibake (ftfy) sur le texte AVANT

@@ -85,8 +85,8 @@ closed item lives in §7 — this list is deliberately short, not a second copy 
 
 | ID | What | Where | Detail |
 |---|---|---|---|
-| **OI-4** | Loss computed on system prompt + user turns, not just the assistant reply — most gradient signal goes into memorizing a constant string. Fix: `DataCollatorForCompletionOnlyLM`. Quality issue, not a crash — real training runs cleanly without it. | `llm_trainer.py` | §10 P4.5 |
-| **OI-6** | 🔴 Confirmed real (2026-08-22), not just "unverified" anymore — see §7.20. `stt_config.yaml` trains Whisper's labels with `remove_punctuation: true` + `lowercase: true` (both real, shipped defaults), so the model learns to *produce* flattened, unpunctuated, lowercased text — `stt_engine.py`'s live `transcribe()` does zero normalization of its own (`.strip()` only), so whatever the model emits goes straight to the LLM. The LLM's own fine-tuning data (`chatml_darja.json`) was never punctuation-stripped or lowercased — a direct sample: 71.9% of its 6,048 user turns contain real punctuation (mostly `؟`), and its domain-specific offer-lookup turns lean on real uppercase Latin product codes (`TOURISTESIM2026`, `BIGBONUS`) that STT's `lowercase: true` would flatten to `touristesim2026` if spoken aloud. Real train/inference distribution mismatch, not theoretical — every voice turn that reaches the LLM without the user manually editing the transcript is out-of-distribution relative to what the LLM was actually fine-tuned on. | `stt_config.yaml`, `stt_engine.py` → `llm_pipeline.py` | §7.20 |
+| **OI-4** | ✅ Closed (2026-08-22) — `DataCollatorForCompletionOnlyLM` wired into `SFTTrainer` in `llm_trainer.py`, masking loss to only the assistant's reply. Verified directly against this project's real ChatML format + the real Qwen2.5 tokenizer before wiring in (labels correctly zero out system+user turns), then proven with a real local training run — see §7.21. | `llm_trainer.py` | §7.21 |
+| **OI-6** | 🟡 Config fixed (2026-08-22), STT retrain still pending — see §7.20/§7.21. Confirmed real, not just "unverified": `stt_config.yaml` trained Whisper's labels flattened (`remove_punctuation`/`lowercase: true`) while the LLM's own fine-tuning data (`chatml_darja.json`) never was — 71.9% of its user turns carry real punctuation, real product codes stay uppercase (`TOURISTESIM2026`). Fixed at the config level: both flipped to `false`, verified the cleaning function now preserves punctuation/casing exactly. **Not yet proven at the model level** — the *next* real STT training run (local smoke test first, matching this project's own workflow, then whichever Kaggle run follows) needs to confirm this doesn't cost real WER; the currently-recovering whisper-large-v3 adapter was trained under the old, flattened config and won't reflect this fix until retrained. | `stt_config.yaml` | §7.20/§7.21 |
 | **OI-21** | `val_size` clamp fixed for LLM and TTS; **`stt_pipeline.split()` still unaudited** for the same unclamped pattern. Hasn't bitten because STT smoke tests always use larger slices. | `stt_pipeline.py` | §7.6 |
 | **OI-22** | `ENVIRONMENT_PROFILES["llm"]["local"]["max_samples"]: 200` likely dead — `apply_environment()` only runs in the training path, not the Data Pipeline path. Not confirmed by reading the function directly. Practical effect: set `max_samples` in the Data Pipeline UI directly, don't rely on the profile. | `config_manager.py` | §6.1 |
 | **OI-23** | Grid Search stall + a `batch_size=-3` crash, both hit once under messy overlapping-request conditions, neither reproduced after a clean restart. `config_manager.py`'s `apply_environment()`/`apply_preset()` is the prime suspect, unread. Confirmed not-reproduced, not confirmed fixed. | `config_manager.py` (suspected) | §7.5 |
@@ -1566,13 +1566,62 @@ shown for the user to review/edit → only then sent), so a user who notices and
 casing/punctuation manually sidesteps it. It would bite immediately if that manual review step
 were ever removed in favor of a fully-automatic mic-to-reply pipeline.
 
-**Not fixed this session — recording the finding, not a code change.** The right fix depends on
-a real product decision this project hasn't made yet: either turn STT's `remove_punctuation`/
-`lowercase` off (risking real Whisper WER regression on lower-resource Darija, unverified either
-way) or add a normalization pass between STT output and the LLM prompt (restoring `؟` after
-question-like transcripts, title-casing recognized product codes) — the second is more
-surgical but needs a real product-code list to match against, which doesn't exist as a
-standalone artifact yet (only implicitly, inside `chatml_darja.json`'s own text).
+**Decision and fix, later the same session**: between the two options above, went with turning
+`remove_punctuation`/`lowercase` off in `stt_config.yaml` rather than building a repair pass —
+simpler, no new code, no dependency on a product-code list that doesn't exist as a standalone
+artifact. `configs/stt_config.yaml`'s `lowercase`/`remove_punctuation` both flipped `true` ->
+`false`. Verified directly against the real cleaning function (not assumed): the same sample
+sentence that used to clean to `'قوللي شنوة العرض touristesim2026 متاع تونسي تليكوم'` (flattened,
+`؟` gone, product code lowercased) now cleans to `'قوللي شنوة العرض TOURISTESIM2026 متاع تونسي
+تليكوم؟'` — byte-for-byte matching what the LLM was actually trained on. **What this does and
+doesn't prove**: this closes the *pipeline* mismatch — Whisper's next training run will target
+text in the LLM's actual style. It does **not** yet prove WER holds up under natural,
+punctuated, mixed-case text — that needs a real training run (local smoke test first, per this
+project's own established workflow, before it ever goes back to Kaggle) to confirm. The
+currently-recovering whisper-large-v3 adapter (§0.2) was trained under the old, flattened
+config and won't reflect this fix regardless of how that recovery resolves.
+
+## §7.21 OI-4 fixed and proven: completion-only loss masking for the LLM (2026-08-22)
+
+**The fix**: `DataCollatorForCompletionOnlyLM` (from `trl`, already a pinned dependency) wired
+into `llm_trainer.py`'s `SFTTrainer` construction, with `response_template = "<|im_start|>
+assistant\n"` — matching `llm_pipeline.py`'s `gold()`/`format_chatml()` exactly, since that's
+the literal string marking where every assistant turn begins in this project's ChatML format.
+Masks loss to -100 (ignored) for every token before the response template, leaving only the
+assistant's actual reply (+ its closing `<|im_end|>`) as the real training target — instead of
+also grading the model on how well it reproduces the constant system prompt and the user's own
+turn.
+
+**A real, reproducible landmine found and worked around while verifying this, not caused by
+this fix**: `trl.trainer.utils` (where the collator actually lives) imports `accelerate` before
+`transformers` at its own module level. On this machine, importing `accelerate` names before
+`transformers` names in that order — in a throwaway test script — segfaults the whole Python
+process outright (not a catchable exception). This is the same *class* of Windows native
+import-order bug this file already documents for `datasets`-before-`transformers` (§7.12 bug
+#7) — just a different package pair, and never previously discovered because
+`llm_trainer.py`'s own existing import order (`transformers` on line 20, `trl` on line 21)
+already avoids it by accident. Confirmed directly: the exact same test crashes with
+`accelerate` imported first, and is clean with `transformers` imported first — matching
+`llm_trainer.py`'s real order exactly. No code change needed for this part, since the existing
+file was already safe — recorded here so a future import reordering (e.g. an alphabetizing
+linter) doesn't reintroduce it silently.
+
+**Verified correct against real data before wiring in**: built a real ChatML string in this
+project's exact `gold()` format, tokenized with the real `Qwen/Qwen2.5-0.5B-Instruct` tokenizer,
+ran it through the collator — confirmed the surviving (non-masked) tokens decode to exactly the
+assistant's reply text plus `<|im_end|>`, nothing from the system prompt or user turn.
+
+**Proven with a real local training run**, not just an import-level check: built a real 28-row
+Gold LLM dataset from `data/llm/chatml_darja.json` (`max_samples=40`, local smoke-test scale,
+same "proves plumbing, not final quality" caveat every first run in this project carries),
+trained `Qwen/Qwen2.5-0.5B-Instruct` + LoRA r=16/α=32 + NF4 4-bit + fp16 for 3 epochs (21 steps)
+with the new collator active. Real, clean convergence: training loss `3.7679 -> 1.6810` (final
+`train_loss: 2.444` averaged), eval loss `3.0164 -> 2.3052 -> 1.9749` at its three real eval
+checkpoints — both trending down together, no crash, no NaN. **Worth noting explicitly, not a
+red flag**: these loss values read higher than a typical pre-fix run at a glance — that's the
+correct, expected effect of the fix, not a regression. The old loss was averaged over a lot of
+easy, constant, memorizable system-prompt tokens dragging the number down; the new loss is a
+purer, harder, more honest measure of how well the model predicts the actual reply.
 
 ---
 

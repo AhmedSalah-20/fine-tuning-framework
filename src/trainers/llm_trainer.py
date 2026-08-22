@@ -18,7 +18,7 @@ from src.base.base_trainer import BaseTrainer
 import torch
 import os
 from transformers import AutoModelForCausalLM, AutoTokenizer, TrainingArguments
-from trl import SFTTrainer
+from trl import SFTTrainer, DataCollatorForCompletionOnlyLM
 from peft import TaskType
 
 
@@ -280,6 +280,25 @@ class LLMTrainer(BaseTrainer):
         # still tries to re-wrap here, that will show up as a different,
         # new error — tell me and we'll look at trl's actual source for
         # this version rather than guess a second time.
+        # FIXED (2026-08-22, OI-4) — without an explicit data_collator, SFTTrainer's
+        # default computes loss over the WHOLE formatted sequence, including the
+        # constant system prompt and the user turn — most gradient signal was going
+        # into memorizing "أنت مساعد صوتي ذكي..." verbatim rather than learning to
+        # generate good replies. DataCollatorForCompletionOnlyLM masks everything
+        # before response_template to -100 (ignored by the loss), leaving only the
+        # assistant's actual reply as the real training target. response_template
+        # must match gold()'s own format_chatml() exactly (llm_pipeline.py) —
+        # "<|im_start|>assistant\n" is where every assistant turn begins there;
+        # if that format ever changes, this needs to change with it. Verified
+        # directly against this project's real ChatML format + the real Qwen2.5
+        # tokenizer before wiring in: labels correctly zero out the system+user
+        # turns and the template itself, keeping only the assistant's reply +
+        # <|im_end|> as trainable tokens.
+        response_template = "<|im_start|>assistant\n"
+        completion_collator = DataCollatorForCompletionOnlyLM(
+            response_template, tokenizer=self.tokenizer
+        )
+
         trainer = SFTTrainer(
             model=self.model,
             train_dataset=train_dataset,
@@ -287,6 +306,7 @@ class LLMTrainer(BaseTrainer):
             args=training_args,
             dataset_text_field=text_field,
             max_seq_length=int(self.config["dataset"].get("max_seq_length", 2048)),
+            data_collator=completion_collator,
             callbacks=getattr(self, "callbacks", None) or None,   # <-- Phase 3
         )
 
