@@ -1,0 +1,32 @@
+# tts_service/requirements-docker.txt
+#
+# Scoped specifically to what tts_service/app.py itself actually imports
+# (confirmed by reading its source, not copied wholesale from
+# tts_service/requirements.txt — that file also covers chatterbox_sweep.py's
+# training-time needs, which this Docker image never runs). torch/
+# torchvision/torchaudio and transformers are installed as separate steps
+# in tts_service/Dockerfile, not listed here — see that file's own header
+# for why the order matters.
+#
+# Real, deliberate difference from tts_service/requirements.txt: fastapi is
+# NOT pinned to 0.104.1 here. That pin was never a genuine tts_service/app.py
+# requirement (see that file's own comment) and breaks on a real, fresh
+# install — chatterbox-tts pulls in gradio, which needs fastapi>=0.115.2.
+# Matches the main app's own now-current fastapi/starlette pair
+# (requirements.txt) for consistency, not independently re-verified against
+# this specific image beyond a version-compatibility check.
+
+chatterbox-tts==0.1.7
+setuptools<81
+
+numpy==1.26.4
+pandas<3.0
+
+peft>=0.13.0
+librosa
+soundfile
+
+fastapi==0.141.1
+starlette==1.6.0
+uvicorn==0.24.0
+PyYAML==6.0.1

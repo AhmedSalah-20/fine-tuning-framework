@@ -1,0 +1,65 @@
+# Ooredoo AI Framework — local/single-server orchestration
+#
+# Two services, matching the real, existing two-venv architecture
+# (README.md's "Two environments" section) — not a new design, just the
+# same split expressed as containers instead of local venvs. `app` works on
+# its own (training, Benchmarking, STT, LLM chat); `tts_service` is only
+# needed for spoken replies in the Voice Chatbot, same as locally.
+#
+# GPU passthrough requires the NVIDIA Container Toolkit installed on the
+# host — without it, remove the `deploy.resources.reservations.devices`
+# blocks below and both services fall back to CPU (functional, slow).
+#
+# Usage:
+#   docker compose up --build          # both services
+#   docker compose up --build app      # just the main app, no TTS playback
+#
+# ⚠️ Before first run: `backend/users_db.json` is bind-mounted below so
+# real accounts/credentials persist outside the container. Docker creates a
+# DIRECTORY at that path instead of a file if it doesn't already exist on
+# the host, which breaks load_db()'s open(DB_FILE) call — create an empty
+# file first: `New-Item -ItemType File backend\users_db.json` (PowerShell)
+# or `touch backend/users_db.json` (bash), if it isn't already there.
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      - TTS_SERVICE_URL=http://tts_service:8001
+    volumes:
+      - ./configs:/app/configs
+      - ./outputs:/app/outputs
+      - ./mlruns:/app/mlruns
+      - ./data:/app/data
+      - ./backend/users_db.json:/app/backend/users_db.json
+      - ./frontend/static/generated_audio:/app/frontend/static/generated_audio
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+
+  tts_service:
+    build:
+      context: .
+      dockerfile: tts_service/Dockerfile
+    ports:
+      - "8001:8001"
+    volumes:
+      - ./configs:/app/configs
+      - ./outputs:/app/outputs
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped

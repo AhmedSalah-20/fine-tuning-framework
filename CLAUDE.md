@@ -34,7 +34,7 @@
 | **4** | Benchmarking | ✅ Complete, hardware-verified |
 | **4.5** | LLM Local Validation | 🟢 Verification complete — 1 quality item (OI-4) deferred, non-blocking |
 | **5** | Voice Chatbot / TTS | ✅ **Complete.** Both TTS architectures individually proven — Chatterbox (Kaggle training, §7.7; local Grid Search/Optuna tooling built and interface-reachable, §7.15) and SpeechT5 (local single/Grid Search/Optuna, all three proven twice independently after a real data-loss recovery, §7.14). Voice Chatbot itself confirmed working end-to-end for real — mic → STT → LLM → TTS → spoken reply, real trained adapters throughout, §7.16. `tts_engine.py` and `voice_session.py` (both listed in the original roadmap) turned out unnecessary — the real, evolved architecture uses `tts_client.py` (a thin HTTP client, not a resident engine) and frontend-side orchestration instead; see §7.16 for why. Real, open quality gaps remain (LLM small-model drift, Chatterbox's own repetition-safety-net firing early — OI-47) but the integration itself is done. |
-| **6** | Polish (Docker, CI, pinning, README) | ⏸️ Not started — genuinely next. Optuna + MLflow genuinely done (not scaffolding). DeepSpeed/FSDP wired, real multi-GPU validation pending (OI-29). |
+| **6** | Polish (Docker, CI, pinning, README) | 🟢 Docker + CI added 2026-08-22 (real `Dockerfile`s for both services + `docker-compose.yml` + a GitHub Actions smoke-test/build workflow — not yet validated with a real `docker build`, no Docker installed locally; first real proof is CI's own run on GitHub's infrastructure). Pinning (OI-15/OI-39) effectively done. README done (OI-19). Optuna + MLflow genuinely done (not scaffolding). DeepSpeed/FSDP wired, real multi-GPU validation still pending (OI-29) — expected to happen on the receiving team's own hardware, not locally. Remaining real gap: no automated `pytest` suite. |
 | **New** | Benchmarking→Deploy connection | ✅ Complete and proven live — real Deploy button, real Active Model panel |
 | **New** | Training concurrency (OI-11) | ✅ Closed — one registry keyed by `(kind, model_type)`, proven via simultaneous STT+LLM launch |
 | — | Kaggle scale-up | 🟢 **STT: real large-v3 result exists (WER 0.4838) but the file itself was lost to OI-38 — re-running now.** LLM: full-data manual result stands (`eval_loss=0.543`); Optuna sweep chain fully debugged and proven (OI-33 effectively closed), 4-trial/800-step re-run in progress. |
@@ -1898,15 +1898,60 @@ back to audio. **Proven locally, twice independently** (OI-34, §7.12, §7.14) �
 Grid Search, and a 10-trial Optuna sweep all completed for real, at local smoke-test scale.
 Not yet run at Kaggle scale.
 
-## Phase 6 — Polish — ⏸️ NOT STARTED, genuinely next
+## Phase 6 — Polish — 🟢 Docker + CI now real; pinning effectively done
 
-Dockerfile, GitHub Actions, README (✅ OI-19 closed, §7.18), and pinning
-`transformers`/`peft`/`trl`/`accelerate`/`datasets`/`huggingface_hub`/`speechbrain`/
-`safetensors` (OI-15, OI-39 — real crashes traced to this several times now). A
-`venv-chatterbox`-specific `requirements.txt` now exists (`tts_service/requirements.txt`).
+**Dockerfile + GitHub Actions added (2026-08-22)**, closing the two items this project's own
+brief explicitly names in its Stack Technique that were sitting at zero. Two images, matching
+the real, existing two-venv split (`README.md`'s "Two environments" section) rather than
+inventing a new architecture: `Dockerfile` (main app, `torch==2.5.1`) and
+`tts_service/Dockerfile` (Chatterbox microservice, `torch==2.6.0` — needs the real, proven
+4-step install sequence `requirements-chatterbox-kaggle.txt` already documents, adapted here
+since this image, unlike the Kaggle training script, genuinely needs `fastapi`/`uvicorn`; a
+new `tts_service/requirements-docker.txt` scopes those to exactly what `tts_service/app.py`
+itself imports — confirmed by reading its source, not copied wholesale from the venv's own
+requirements file, which also carries `chatterbox_sweep.py`'s training-time deps this image
+never runs). `docker-compose.yml` wires both together with GPU passthrough
+(`deploy.resources.reservations.devices`) and real volume mounts for `configs/`, `outputs/`,
+`mlruns/`, and `backend/users_db.json` — the last one needs an empty file created on the host
+first, or Docker creates a directory at that path instead (documented in the compose file's
+own header, a real, known Docker gotcha, not guessed).
+
+**A real bug caught before it ever reached GitHub**: the CI workflow's own `on:` key, written
+unquoted, parses as the YAML boolean `true` rather than the string `"on"` — a well-known
+GitHub Actions footgun. Caught by actually running the file through `yaml.safe_load()` and
+inspecting the parsed keys, not assumed correct from writing it — the raw dict came back with
+`"true": {...}` instead of `"on": {...}`. Fixed by quoting it (`"on":`), re-verified the same
+way.
+
+**The CI smoke-test job is deliberately shaped around a real regression, not a hypothetical
+one**: `python -c "import backend.app"` plus one real authenticated request through
+`TestClient` is exactly the check that would have caught the real `TemplateResponse` bug this
+same session hit live on 2026-08-22 (§7.21-adjacent) — a dependency bump broke every page load
+after login, and the only reason it was caught was a human trying to log in. Verified the exact
+smoke-test logic locally before trusting it in the workflow file: a real unauthenticated
+request to `/api/config/llm` returns `401` (confirms `require_role()` is wired), and `/login`
+renders `200` with real content.
+
+**Real, honest limitation**: no Docker installed on this machine, so `docker build` was never
+run locally against either Dockerfile — the actual first real validation happens once this is
+pushed and `docker-build-app`/`docker-build-tts` run for real on GitHub's own infrastructure
+(which does have Docker). Everything else (package names, install order, health-check
+endpoints `/api/health` and `/health`, `PROJECT_ROOT`'s path resolution, `TTS_SERVICE_URL`'s
+real env var name) was confirmed by reading the actual source, not guessed.
+
+**Pinning (OI-15, OI-39) — effectively done**, not still "next": `transformers`, `peft`,
+`trl`, `accelerate` were already exact-pinned before this session; `datasets` and
+`huggingface_hub` tightened from floors to exact versions this session (2026-08-22, earlier);
+`safetensors` and `speechbrain` already exact-pinned. A `venv-chatterbox`-specific
+`requirements.txt` (and now `requirements-docker.txt`) both exist.
+
 Under the enterprise-deployment goal, OI-13/OI-14 belong here or earlier — both closed
 2026-08-21. OI-46 (TTS deploy has no architecture check before loading an adapter) is fully
 closed too, both halves: load-time (§7.19) and deploy-time (OI-49, §7.19).
+
+**Still genuinely open in this phase**: no automated `pytest` suite beyond the one CI smoke
+job — every other verification this project does (including everything in this very session)
+is a one-off script written, run once, and discarded, not a reusable regression test.
 
 ---
 

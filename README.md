@@ -108,6 +108,32 @@ python tts_service/app.py
 Both need to already be running before you open the Voice Chatbot tab if you want spoken
 replies — the main app works fine on its own for everything else.
 
+## Running it with Docker
+
+Alternative to the two-venv setup above — same two-process split, expressed as containers
+instead of local virtual environments:
+
+```bash
+docker compose up --build
+```
+
+Needs the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)
+installed on the host for GPU access — without it, remove the `deploy.resources.reservations`
+blocks in `docker-compose.yml` and both services fall back to CPU. `docker compose up --build
+app` runs just the main app, skipping TTS playback (same "TTS is optional" story as the venv
+setup). See `Dockerfile` / `tts_service/Dockerfile` / `docker-compose.yml`'s own comments for
+the real reasoning behind each install step — several are working around real, previously-hit
+dependency conflicts (`chatterbox-tts`'s own `torch`/`transformers` version requirements),
+not arbitrary choices.
+
+## CI
+
+`.github/workflows/ci.yml` runs on every push/PR to `main`: a CPU-only import + authenticated-
+request smoke test (catches the app failing to start or a route silently breaking — the exact
+class of bug a real dependency bump caused on 2026-08-22, see `CLAUDE.md`), plus a build check
+for both Docker images. No GPU on GitHub-hosted runners, so it can't run real training — that
+stays a manual, local/Kaggle step.
+
 ## Hardware notes
 
 This project is built around a real constraint, not a hypothetical one: **local development

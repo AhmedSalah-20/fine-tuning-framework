@@ -1,0 +1,40 @@
+# Keeps the build context small and makes sure nothing gitignored (real
+# credentials, generated audio, trained adapters, MLflow runs) ever gets
+# baked into an image layer by accident — mirrors .gitignore's own real
+# exclusions, not a separate policy.
+
+.git/
+.github/
+
+venv/
+venv-chatterbox/
+venv_broken_backup/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+outputs/
+mlruns/
+optuna_studies.db
+frontend/static/generated_audio/
+backend/users_db.json
+
+logs/
+*.log
+cache/
+hf_cache/
+.huggingface/
+
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+*.tmp
+*.bak
+*.swp
+
+data/*
+!data/llm/
+data/llm/*
+!data/llm/chatml_darja.json
