@@ -2217,6 +2217,17 @@ Dated index only — full mechanism for any entry lives in §7 or §0.3, not rep
   full-size rendered HTML, not a redirect. **Lesson for next time**: verifying a web-framework
   version bump needs a real authenticated request through the exact broken code path, not just
   an anonymous hit to the same URL — the two can silently exercise completely different code.
+  **Follow-up, same session**: given how large the fastapi/starlette jump actually was
+  (0.27.0 -> 1.6.0), didn't stop at the one bug found — checked the other three
+  version-sensitive surfaces this app actually depends on before trusting the upgrade further:
+  `StaticFiles` (real `GET /static/script.js` -> 200, real bytes), `CORSMiddleware` (header
+  present on a real cross-origin request), and the `StreamingResponse`-based SSE training
+  stream — the one that mattered most, since it's core to Active Training/Grid Search/Optuna.
+  Tested for real by registering a fake `TrainingRunner` directly in `active_work_registry`
+  (no GPU/model needed) with real history frames, then hitting `/api/training/stream/llm`
+  through `TestClient`: real `200`, real `text/event-stream` content-type, both history
+  frames replayed with correct `id:`/`event:`/`data:` SSE framing. No further regressions
+  found.
 - **2026-08-22 (continued) — the exposed plaintext password (`asas290920`, shared by both real
   accounts, sitting in the repo's `Initial commit` on GitHub) rotated for real.** User chose
   "rotate now, leave git history alone" over rewriting history — the destructive option (git
