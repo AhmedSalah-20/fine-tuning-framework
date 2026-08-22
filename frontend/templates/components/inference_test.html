@@ -1,0 +1,158 @@
+<!--
+  frontend/templates/components/inference_test.html — Inference Test
+
+  NEW, per l'encadrant's request: try a SPECIFIC completed run's own adapter
+  directly, right after training finishes — separate from Deploy (Benchmarking),
+  which changes the shared configs/inference_config.yaml the Voice Chatbot's
+  resident engines read. Every test here builds a fresh, throwaway model
+  instance server-side and releases it after one call — see
+  src/inference/inference_test_service.py's own header for the full reasoning.
+
+  Available to BOTH roles (index.html includes this unconditionally, same as
+  Executive Overview / Voice Chatbot) — Administrateur is a superset of MLOps
+  Engineer since 2026-08-22.
+
+  Same convention as benchmarking.html: CSS scoped under #page-inference-test,
+  prefixed `it-`, reusing card/badge/btn-outline and chatbot.html's
+  playground-layout/play-sidebar/status-pill/inf-stat as-is — no new global
+  classes, no build step (§9).
+-->
+
+<section id="page-inference-test" class="tab-content">
+
+  <style>
+    #page-inference-test {
+      --it-ink: #0F172A;
+      --it-muted: #64748B;
+      --it-line: #E2E8F0;
+      --it-surface: #FFFFFF;
+      --it-sunken: #F8FAFC;
+      --it-red: #ED1C24;
+      --it-green: #059669;
+      --it-green-soft: #ECFDF5;
+      --it-amber: #B45309;
+      --it-amber-soft: #FFFBEB;
+    }
+
+    #page-inference-test .it-modality-tabs {
+      display: flex; gap: 6px; margin-bottom: 16px;
+    }
+    #page-inference-test .it-modality-tab {
+      flex: 1; padding: 8px 10px; border: 1px solid var(--it-line); border-radius: 8px;
+      background: var(--it-surface); font-size: 12px; font-weight: 700;
+      text-align: center; cursor: pointer; color: var(--it-muted);
+    }
+    #page-inference-test .it-modality-tab.is-active {
+      background: #FFF5F5; border-color: var(--it-red); color: var(--it-red);
+    }
+
+    #page-inference-test .it-run-list { max-height: 420px; overflow-y: auto; margin: 0 -20px -20px; }
+    #page-inference-test .it-run {
+      display: flex; flex-direction: column; gap: 3px; padding: 10px 20px;
+      border-top: 1px solid var(--it-line); cursor: pointer; transition: background .12s ease;
+    }
+    #page-inference-test .it-run:hover { background: var(--it-sunken); }
+    #page-inference-test .it-run.is-selected { background: #FFF5F5; box-shadow: inset 3px 0 0 var(--it-red); }
+    #page-inference-test .it-run-id {
+      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      font-size: 11.5px; font-weight: 600; color: var(--it-ink); word-break: break-all;
+    }
+    #page-inference-test .it-run-meta { font-size: 11px; color: var(--it-muted); }
+    #page-inference-test .it-empty {
+      padding: 24px 16px; text-align: center; color: var(--it-muted); font-size: 12.5px;
+    }
+    #page-inference-test .it-empty i { font-size: 22px; color: var(--it-line); display: block; margin-bottom: 8px; }
+
+    #page-inference-test .it-panel { display: none; }
+    #page-inference-test .it-panel.is-active { display: block; }
+
+    #page-inference-test .it-text-input {
+      width: 100%; min-height: 90px; padding: 12px; border: 1px solid var(--it-line);
+      border-radius: 8px; font-size: 13px; font-family: inherit; resize: vertical; margin-bottom: 12px;
+    }
+    #page-inference-test .it-mic-row { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+    #page-inference-test .it-mic-btn {
+      width: 44px; height: 44px; border-radius: 50%; border: 1px solid var(--it-line);
+      background: var(--it-surface); cursor: pointer; font-size: 16px; color: var(--it-muted);
+    }
+    #page-inference-test .it-mic-btn.is-recording { background: var(--it-red); color: #FFF; border-color: var(--it-red); }
+
+    #page-inference-test .it-resolved {
+      margin-top: 16px; padding: 10px 12px; background: var(--it-sunken); border: 1px solid var(--it-line);
+      border-radius: 8px; font-size: 11.5px; font-family: ui-monospace, Menlo, Consolas, monospace;
+      color: var(--it-muted); line-height: 1.7; word-break: break-all;
+    }
+    #page-inference-test .it-result {
+      margin-top: 12px; padding: 14px; background: var(--it-surface); border: 1px solid var(--it-line);
+      border-radius: 8px; font-size: 13.5px; line-height: 1.6; min-height: 40px; white-space: pre-wrap;
+    }
+    #page-inference-test .it-result audio { width: 100%; }
+    #page-inference-test .it-status-pill.is-error { background: #FEF2F2; color: var(--it-red); }
+    #page-inference-test .it-status-pill.is-busy { background: var(--it-amber-soft); color: var(--it-amber); }
+  </style>
+
+  <div class="playground-layout">
+    <!-- Left: modality + run picker -->
+    <div class="play-sidebar">
+      <h4>MODALITÉ</h4>
+      <div class="it-modality-tabs">
+        <div class="it-modality-tab is-active" data-modality="llm" onclick="onInferenceTestModalityChange('llm')">LLM</div>
+        <div class="it-modality-tab" data-modality="stt" onclick="onInferenceTestModalityChange('stt')">STT</div>
+        <div class="it-modality-tab" data-modality="tts" onclick="onInferenceTestModalityChange('tts')">TTS</div>
+      </div>
+
+      <h4 class="mt-4">RUN À TESTER</h4>
+      <div class="it-run-list" id="it-run-list">
+        <div class="it-empty"><i class="fas fa-spinner fa-spin"></i><p>Chargement des runs…</p></div>
+      </div>
+    </div>
+
+    <!-- Right: input + output -->
+    <div class="chat-container card">
+      <div class="chat-header">
+        <div>
+          <h3>Inference Test</h3>
+          <p>Teste l'adapter d'un run précis — indépendant de ce qui est Déployé</p>
+        </div>
+      </div>
+
+      <div style="padding: 20px;">
+        <!-- LLM panel -->
+        <div class="it-panel is-active" id="it-panel-llm">
+          <textarea class="it-text-input" id="it-llm-input" placeholder="Message à envoyer au modèle testé…"></textarea>
+          <button class="btn-outline" id="it-llm-run-btn" onclick="runLlmInferenceTest()" disabled>
+            <i class="fas fa-play"></i> Run Test
+          </button>
+        </div>
+
+        <!-- STT panel -->
+        <div class="it-panel" id="it-panel-stt">
+          <div class="it-mic-row">
+            <button class="it-mic-btn" id="it-mic-btn" onclick="itToggleMicRecording()" title="Enregistrer">
+              <i class="fas fa-microphone"></i>
+            </button>
+            <span id="it-mic-status" style="font-size:12.5px; color:var(--it-muted);">Clique pour enregistrer un extrait</span>
+          </div>
+          <button class="btn-outline" id="it-stt-run-btn" onclick="runSttInferenceTest()" disabled>
+            <i class="fas fa-play"></i> Run Test
+          </button>
+        </div>
+
+        <!-- TTS panel -->
+        <div class="it-panel" id="it-panel-tts">
+          <textarea class="it-text-input" id="it-tts-input" placeholder="Texte à synthétiser…"></textarea>
+          <button class="btn-outline" id="it-tts-run-btn" onclick="runTtsInferenceTest()" disabled>
+            <i class="fas fa-play"></i> Run Test
+          </button>
+        </div>
+
+        <!-- Shared output -->
+        <div class="status-pill" id="it-status-pill" style="margin-top:16px; display:none;">
+          <span class="dot"></span> <span id="it-status-text">—</span>
+        </div>
+        <div class="it-resolved" id="it-resolved" style="display:none;"></div>
+        <div class="it-result" id="it-result" style="display:none;"></div>
+      </div>
+    </div>
+  </div>
+</section>

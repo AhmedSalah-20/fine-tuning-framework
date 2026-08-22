@@ -1122,6 +1122,12 @@ function switchTab(tabId) {
        initOverviewTab();
     }
 
+    // NEW (Inference Test, per l'encadrant): hydrate the run list every time
+    // this tab opens, same trigger pattern as config/benchmarking above.
+    if (tabId === 'inference-test') {
+        initInferenceTestTab();
+    }
+
     // 4. Highlight clicked button (kenu mawjoud)
     const activeBtn = document.querySelector(`.menu-btn[onclick="switchTab('${tabId}')"]`);
     if (activeBtn) {
@@ -1137,7 +1143,8 @@ function switchTab(tabId) {
         'training': '<i class="fas fa-rocket"></i> Active Training',
         'chatbot': '<i class="fas fa-comment-dots"></i> Voice Chatbot',
         'benchmarking': '<i class="fas fa-balance-scale"></i> Benchmarking',
-        'user-management': '<i class="fas fa-users-cog"></i> User Management'
+        'user-management': '<i class="fas fa-users-cog"></i> User Management',
+        'inference-test': '<i class="fas fa-vial"></i> Inference Test'
     };
     
     const pageTitle = document.getElementById('page-title');
@@ -3055,4 +3062,267 @@ function renderRepoTree(tree) {
     }
 
     container.innerHTML = `<ul>${renderNode(tree)}</ul>`;
+}
+
+// ==========================================
+// INFERENCE TEST — per l'encadrant's request: try a SPECIFIC completed run's
+// own adapter directly, separate from Deploy (which changes the shared,
+// live inference_config.yaml the Voice Chatbot's resident engines read).
+// Available to both roles — index.html includes this tab unconditionally.
+// ==========================================
+const itState = {
+    modality: 'llm',
+    runs: [],
+    selectedRunId: null,
+    mediaRecorder: null,
+    audioChunks: [],
+    isRecording: false,
+    recordedBlob: null,
+};
+
+function itEsc(value) {
+    return String(value ?? '').replace(/[&<>"']/g,
+        c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+async function initInferenceTestTab() {
+    await loadInferenceTestRuns();
+}
+
+async function onInferenceTestModalityChange(modality) {
+    itState.modality = modality;
+    itState.selectedRunId = null;
+
+    document.querySelectorAll('#page-inference-test .it-modality-tab').forEach(tab => {
+        tab.classList.toggle('is-active', tab.dataset.modality === modality);
+    });
+    document.querySelectorAll('#page-inference-test .it-panel').forEach(panel => {
+        panel.classList.toggle('is-active', panel.id === `it-panel-${modality}`);
+    });
+    itSetRunButtonsDisabled(true);
+    itHideOutput();
+
+    await loadInferenceTestRuns();
+}
+
+function itSetRunButtonsDisabled(disabled) {
+    ['it-llm-run-btn', 'it-stt-run-btn', 'it-tts-run-btn'].forEach(id => {
+        const btn = document.getElementById(id);
+        if (btn) btn.disabled = disabled;
+    });
+}
+
+async function loadInferenceTestRuns() {
+    const list = document.getElementById('it-run-list');
+    if (!list) return;
+
+    list.innerHTML = `<div class="it-empty"><i class="fas fa-spinner fa-spin"></i><p>Chargement des runs…</p></div>`;
+
+    try {
+        const res = await fetch(`/api/benchmarking/runs/${itState.modality}?eligible_only=true`);
+        const data = await res.json();
+        if (data.status !== 'success') throw new Error(data.detail || data.message || 'Réponse inattendue');
+
+        itState.runs = data.runs || [];
+        renderInferenceTestRunList();
+    } catch (err) {
+        list.innerHTML = `<div class="it-empty"><i class="fas fa-triangle-exclamation"></i><p>${itEsc(err.message)}</p></div>`;
+    }
+}
+
+function renderInferenceTestRunList() {
+    const list = document.getElementById('it-run-list');
+    if (!list) return;
+
+    if (!itState.runs.length) {
+        list.innerHTML = `<div class="it-empty">
+            <i class="fas fa-inbox"></i>
+            <p>Aucun run testable pour cette modalité — lance un entraînement dans Active Training d'abord.</p>
+            </div>`;
+        return;
+    }
+
+    const primaryMetric = { llm: 'best_perplexity', stt: 'best_eval_wer_pct', tts: null }[itState.modality];
+
+    list.innerHTML = itState.runs.map(run => {
+        const hp = run.hyperparams || {};
+        const isSelected = itState.selectedRunId === run.run_id;
+        const metricValue = primaryMetric ? run.metrics?.[primaryMetric] : null;
+
+        const bits = [];
+        if (hp.model_id) bits.push(itEsc(hp.model_id));
+        if (metricValue != null) bits.push(`${primaryMetric}=${itEsc(metricValue)}`);
+
+        return `
+        <div class="it-run ${isSelected ? 'is-selected' : ''}" onclick="selectInferenceTestRun('${itEsc(run.run_id)}')">
+            <div class="it-run-id">${itEsc(run.run_id)}</div>
+            <div class="it-run-meta">${bits.join(' · ') || 'Aucune métadonnée'}</div>
+        </div>`;
+    }).join('');
+}
+
+function selectInferenceTestRun(runId) {
+    itState.selectedRunId = runId;
+    renderInferenceTestRunList();
+    itSetRunButtonsDisabled(false);
+    itHideOutput();
+}
+
+function itHideOutput() {
+    const pill = document.getElementById('it-status-pill');
+    const resolved = document.getElementById('it-resolved');
+    const result = document.getElementById('it-result');
+    if (pill) pill.style.display = 'none';
+    if (resolved) resolved.style.display = 'none';
+    if (result) result.style.display = 'none';
+}
+
+function itSetStatus(kind, text) {
+    const pill = document.getElementById('it-status-pill');
+    const label = document.getElementById('it-status-text');
+    if (!pill || !label) return;
+    pill.style.display = 'flex';
+    pill.classList.remove('is-error', 'is-busy');
+    if (kind === 'error') pill.classList.add('is-error');
+    if (kind === 'busy') pill.classList.add('is-busy');
+    label.textContent = text;
+}
+
+function itShowResolved(resolved) {
+    const el = document.getElementById('it-resolved');
+    if (!el || !resolved) return;
+    const lines = [
+        `run_id: ${resolved.run_id}`,
+        `base_model_id: ${resolved.base_model_id || '(config default)'}`,
+        `adapter_path: ${resolved.adapter_path}`,
+    ];
+    if (resolved.architecture) lines.push(`architecture: ${resolved.architecture}`);
+    el.textContent = lines.join('\n');
+    el.style.display = 'block';
+}
+
+// Shared by all three run*InferenceTest() functions below — same 409/400
+// error-shape handling this project's error-message fix already established
+// (data.detail is FastAPI's own HTTPException shape; data.message is this
+// project's own JSONResponse shape — check both, never just one).
+async function itHandleResponse(res, onSuccess) {
+    const data = await res.json();
+    if (data.status !== 'success') {
+        // On a 409, data.active/data.active_sweep (from GpuBusyError's own
+        // payload) carry the conflicting run's status_dict() — the message
+        // text alone already names it, so nothing further to extract here.
+        const reason = data.detail || data.message || 'Réponse inattendue';
+        itSetStatus(res.status === 409 ? 'busy' : 'error', reason);
+        return;
+    }
+    onSuccess(data);
+}
+
+async function runLlmInferenceTest() {
+    if (!itState.selectedRunId) return;
+    const input = document.getElementById('it-llm-input');
+    const message = input ? input.value.trim() : '';
+    if (!message) { itSetStatus('error', 'Écris un message avant de lancer le test.'); return; }
+
+    itHideOutput();
+    itSetStatus('loading', 'Chargement du modèle et génération en cours…');
+
+    try {
+        const res = await fetch(`/api/inference-test/llm/${itState.selectedRunId}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ message }),
+        });
+        await itHandleResponse(res, (data) => {
+            itSetStatus('success', 'Terminé');
+            itShowResolved(data.resolved);
+            const result = document.getElementById('it-result');
+            if (result) { result.textContent = data.reply; result.style.display = 'block'; }
+        });
+    } catch (err) {
+        itSetStatus('error', 'Erreur de connexion : ' + err.message);
+    }
+}
+
+async function itToggleMicRecording() {
+    const micBtn = document.getElementById('it-mic-btn');
+    const micStatus = document.getElementById('it-mic-status');
+
+    if (!itState.isRecording) {
+        try {
+            const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            itState.mediaRecorder = new MediaRecorder(stream);
+            itState.audioChunks = [];
+            itState.mediaRecorder.ondataavailable = (event) => itState.audioChunks.push(event.data);
+            itState.mediaRecorder.onstop = () => {
+                itState.mediaRecorder.stream.getTracks().forEach(track => track.stop());
+                itState.recordedBlob = new Blob(itState.audioChunks, { type: 'audio/webm' });
+                if (micStatus) micStatus.textContent = 'Extrait enregistré — prêt à tester';
+            };
+            itState.mediaRecorder.start();
+            itState.isRecording = true;
+            if (micBtn) micBtn.classList.add('is-recording');
+            if (micStatus) micStatus.textContent = 'Enregistrement… clique pour arrêter';
+        } catch (error) {
+            itSetStatus('error', 'Micro inaccessible : ' + error.message);
+        }
+    } else {
+        itState.mediaRecorder.stop();
+        itState.isRecording = false;
+        if (micBtn) micBtn.classList.remove('is-recording');
+    }
+}
+
+async function runSttInferenceTest() {
+    if (!itState.selectedRunId) return;
+    if (!itState.recordedBlob) { itSetStatus('error', 'Enregistre un extrait audio avant de lancer le test.'); return; }
+
+    itHideOutput();
+    itSetStatus('loading', 'Chargement du modèle et transcription en cours…');
+
+    try {
+        const formData = new FormData();
+        formData.append('file', itState.recordedBlob, 'recording.webm');
+        const res = await fetch(`/api/inference-test/stt/${itState.selectedRunId}`, {
+            method: 'POST',
+            body: formData,
+        });
+        await itHandleResponse(res, (data) => {
+            itSetStatus('success', 'Terminé');
+            itShowResolved(data.resolved);
+            const result = document.getElementById('it-result');
+            if (result) { result.textContent = data.transcription; result.style.display = 'block'; }
+        });
+    } catch (err) {
+        itSetStatus('error', 'Erreur de connexion : ' + err.message);
+    }
+}
+
+async function runTtsInferenceTest() {
+    if (!itState.selectedRunId) return;
+    const input = document.getElementById('it-tts-input');
+    const text = input ? input.value.trim() : '';
+    if (!text) { itSetStatus('error', 'Écris un texte avant de lancer le test.'); return; }
+
+    itHideOutput();
+    itSetStatus('loading', 'Chargement du modèle et synthèse en cours… (peut prendre plusieurs minutes sur CPU)');
+
+    try {
+        const res = await fetch(`/api/inference-test/tts/${itState.selectedRunId}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ text }),
+        });
+        await itHandleResponse(res, (data) => {
+            itSetStatus('success', 'Terminé');
+            itShowResolved(data.resolved);
+            const result = document.getElementById('it-result');
+            if (result) {
+                result.innerHTML = `<audio controls src="${itEsc(data.audio_path)}"></audio>`;
+                result.style.display = 'block';
+            }
+        });
+    } catch (err) {
+        itSetStatus('error', 'Erreur de connexion : ' + err.message);
+    }
 }

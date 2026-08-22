@@ -75,6 +75,7 @@ from src.inference.llm_engine import LLMEngine
 from src.inference.tts_client import TTSClient
 from src.inference.speecht5_engine import SpeechT5Engine
 from src.inference.tts_router import TTSEngineRegistry
+from src.inference import inference_test_service as itest
 
 # ==========================================
 # 1. LOGGING & APP INITIALIZATION
@@ -1100,6 +1101,119 @@ async def chat_with_llm(request: ChatRequest, user_email_auth: str = Depends(req
         return {"status": "success", "reply": reply}
     except Exception as e:
         logger.error(f"❌ LLM chat error: {e}")
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+
+
+# ==========================================
+# INFERENCE TEST — per l'encadrant's request: try a SPECIFIC completed run's
+# own adapter directly, separate from Deploy (which changes the shared
+# inference_config.yaml the Voice Chatbot's resident engines read). Every
+# route here builds a fresh, throwaway engine, runs one call, and releases —
+# see src/inference/inference_test_service.py's own header for the full
+# reasoning (never touches the resident stt_engine/llm_engine/speecht5_engine/
+# tts_client, never touches inference_config.yaml). Available to both roles.
+# ==========================================
+@app.post("/api/inference-test/llm/{run_id}")
+async def inference_test_llm(run_id: str, request: ChatRequest, user_email_auth: str = Depends(require_any_role)):
+    try:
+        result = itest.run_llm_inference_test(
+            run_id, request.message, llm_config=llm_config,
+            temperature=request.temperature, top_p=request.top_p,
+            max_new_tokens=request.max_new_tokens,
+        )
+        return {
+            "status": "success", "reply": result["reply"],
+            "resolved": {
+                "run_id": run_id, "model_type": "llm",
+                "base_model_id": result["base_model_id"],
+                "adapter_path": str(result["adapter_path"]),
+            },
+        }
+    except itest.GpuBusyError as e:
+        return JSONResponse(status_code=409, content={"status": "error", "message": str(e), **e.payload})
+    except itest.RunNotEligibleError as e:
+        return JSONResponse(status_code=400, content={"status": "error", "message": str(e)})
+    except Exception as e:  # noqa: BLE001
+        logger.error(f"❌ LLM inference test error ({run_id}): {e}", exc_info=True)
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+
+
+@app.post("/api/inference-test/stt/{run_id}")
+async def inference_test_stt(run_id: str, file: UploadFile = File(...), user_email_auth: str = Depends(require_any_role)):
+    # Same temp-file dance as /api/stt/transcribe above (Windows file-lock fix included)
+    tmp_path = None
+    try:
+        audio_bytes = await file.read()
+        suffix = Path(file.filename or "audio.webm").suffix or ".webm"
+
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+            tmp.write(audio_bytes)
+            tmp_path = tmp.name
+
+        import librosa
+        array, sr = librosa.load(tmp_path, sr=None)
+        result = itest.run_stt_inference_test(run_id, array, sr, stt_config=stt_config)
+        return {
+            "status": "success", "transcription": result["transcription"],
+            "resolved": {
+                "run_id": run_id, "model_type": "stt",
+                "base_model_id": result["base_model_id"],
+                "adapter_path": str(result["adapter_path"]),
+            },
+        }
+    except itest.GpuBusyError as e:
+        return JSONResponse(status_code=409, content={"status": "error", "message": str(e), **e.payload})
+    except itest.RunNotEligibleError as e:
+        return JSONResponse(status_code=400, content={"status": "error", "message": str(e)})
+    except Exception as e:  # noqa: BLE001
+        logger.error(f"❌ STT inference test error ({run_id}): {e}", exc_info=True)
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass  # best-effort cleanup — not worth failing the request over
+
+
+@app.post("/api/inference-test/tts/{run_id}")
+async def inference_test_tts(run_id: str, request: TTSRequest, user_email_auth: str = Depends(require_any_role)):
+    try:
+        # Fresh read, same as /api/tts/synthesize — NOT the module-level
+        # tts_inference_cfg captured at process startup, so a Deploy made
+        # after this process started is still reflected in what "default
+        # reference audio" means for a test.
+        current_tts_cfg = load_config("configs/inference_config.yaml").get("tts", {})
+        result = itest.run_tts_inference_test(
+            run_id, request.text, tts_config=tts_config, tts_client=tts_client,
+            default_reference_audio_path=current_tts_cfg.get("reference_audio_path"),
+            default_architecture=tts_registry.default_architecture(),
+        )
+
+        # Same write pattern /api/tts/synthesize already uses — same static
+        # mount, same directory. "test_" prefix keeps a test file visually
+        # distinct from a real chatbot reply in that folder.
+        output_dir = Path(PROJECT_ROOT) / "frontend" / "static" / "generated_audio"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        output_path = output_dir / f"test_{run_id}_{uuid.uuid4().hex}.wav"
+        output_path.write_bytes(result["audio_bytes"])
+
+        return {
+            "status": "success",
+            "audio_path": f"/static/generated_audio/{output_path.name}",
+            "resolved": {
+                "run_id": run_id, "model_type": "tts",
+                "architecture": result["architecture"],
+                "base_model_id": result["base_model_id"],
+                "adapter_path": str(result["adapter_path"]),
+            },
+        }
+    except itest.GpuBusyError as e:
+        return JSONResponse(status_code=409, content={"status": "error", "message": str(e), **e.payload})
+    except itest.RunNotEligibleError as e:
+        return JSONResponse(status_code=400, content={"status": "error", "message": str(e)})
+    except Exception as e:  # noqa: BLE001
+        logger.error(f"❌ TTS inference test error ({run_id}): {e}", exc_info=True)
         return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
 
 

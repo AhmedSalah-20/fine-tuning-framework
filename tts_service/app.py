@@ -67,16 +67,17 @@ TTS_REFERENCE_AUDIO_PATH = _tts_inference_cfg.get("reference_audio_path")
 _model = None
 
 
-def _ensure_loaded():
-    """Loads once, on first call. Deliberately NOT lazy-per-request like
-    STTEngine/LLMEngine's ensure_loaded() pattern in spirit is — but here
-    it's called eagerly at startup (see lifespan() below), not on first
-    request, so the service is already fast by the time anything real
-    hits it, not just from the second request onward."""
-    global _model
-    if _model is not None:
-        return
-
+def _build_chatterbox_instance(adapter_path, reference_audio_path):
+    """NEW (Inference Test feature) — the actual model-building sequence
+    (base model → architecture check → LoRA apply → voice conditioning),
+    extracted out of _ensure_loaded() and parameterized instead of reading
+    the module-level TTS_ADAPTER_PATH/TTS_REFERENCE_AUDIO_PATH constants
+    directly. Two callers: _ensure_loaded() below, building the ONE resident
+    _model singleton at startup (unchanged behavior); POST /test further
+    down, building a THROWAWAY instance from an arbitrary adapter_path for
+    one inference-test call, discarded right after. Same logic, one place —
+    this project's own "shared logic must not be duplicated" rule, applied
+    to what used to be inlined only inside _ensure_loaded()."""
     from chatterbox.mtl_tts import ChatterboxMultilingualTTS
 
     device = "cpu"  # confirmed constraint, not a guess: this doesn't fit
@@ -89,7 +90,7 @@ def _ensure_loaded():
 
     # "t3" confirmed as the real attribute name via direct inspection
     # during training (§7.7) — not a guess here.
-    if TTS_ADAPTER_PATH and Path(TTS_ADAPTER_PATH).exists():
+    if adapter_path and Path(adapter_path).exists():
         # FIXED (OI-46, 2026-08-20): checks the adapter's own recorded
         # architecture (written by *_trainer.py's save_model() — see
         # speecht5_trainer.py, chatterbox_trainer.py) BEFORE loading —
@@ -103,14 +104,14 @@ def _ensure_loaded():
         # something that already works correctly. Only a real, confirmed
         # mismatch refuses; an absent record just can't be checked, and
         # says so instead of guessing either way.
-        arch_file = Path(TTS_ADAPTER_PATH) / "architecture.json"
+        arch_file = Path(adapter_path) / "architecture.json"
         if arch_file.exists():
             import json
             with open(arch_file, encoding="utf-8") as f:
                 recorded_arch = json.load(f).get("architecture")
             if recorded_arch != "chatterbox":
                 raise RuntimeError(
-                    f"Refusing to load {TTS_ADAPTER_PATH!r} — its own recorded "
+                    f"Refusing to load {adapter_path!r} — its own recorded "
                     f"architecture is {recorded_arch!r}, not 'chatterbox'. This "
                     f"service only serves Chatterbox T3 adapters. Loading it "
                     f"anyway would silently produce untrained-sounding audio "
@@ -118,30 +119,40 @@ def _ensure_loaded():
                     f"tts.adapter_path at a real Chatterbox adapter."
                 )
         else:
-            print(f"⚠️ {TTS_ADAPTER_PATH!r} has no architecture.json — can't "
+            print(f"⚠️ {adapter_path!r} has no architecture.json — can't "
                   f"confirm it's actually a Chatterbox adapter (older adapters, "
                   f"saved before this check existed, won't have one). If audio "
                   f"sounds untrained after this loads, this is the first thing "
                   f"to check.", flush=True)
 
         from peft import PeftModel
-        print(f"Loading trained TTS adapter from {TTS_ADAPTER_PATH}", flush=True)
-        model.t3 = PeftModel.from_pretrained(model.t3, TTS_ADAPTER_PATH)
+        print(f"Loading trained TTS adapter from {adapter_path}", flush=True)
+        model.t3 = PeftModel.from_pretrained(model.t3, adapter_path)
     else:
-        print(f"⚠️ TTS_ADAPTER_PATH={TTS_ADAPTER_PATH!r} missing or not found on "
-              f"disk — using the UNTRAINED base Chatterbox model, not the real "
-              f"3-epoch trained one from §7.7. Download it from Kaggle's Output "
-              f"panel and set the real local path.", flush=True)
+        print(f"⚠️ adapter_path={adapter_path!r} missing or not found on "
+              f"disk — using the UNTRAINED base Chatterbox model.", flush=True)
 
-    if TTS_REFERENCE_AUDIO_PATH and Path(TTS_REFERENCE_AUDIO_PATH).exists():
-        print(f"Building voice conditioning from {TTS_REFERENCE_AUDIO_PATH}", flush=True)
-        model.prepare_conditionals(TTS_REFERENCE_AUDIO_PATH, exaggeration=0.5)
+    if reference_audio_path and Path(reference_audio_path).exists():
+        print(f"Building voice conditioning from {reference_audio_path}", flush=True)
+        model.prepare_conditionals(reference_audio_path, exaggeration=0.5)
     else:
-        print(f"⚠️ TTS_REFERENCE_AUDIO_PATH={TTS_REFERENCE_AUDIO_PATH!r} missing "
-              f"or not found — /synthesize will return a clear error until "
-              f"this is set to a real local audio clip.", flush=True)
+        print(f"⚠️ reference_audio_path={reference_audio_path!r} missing "
+              f"or not found — generation will fail until this is set "
+              f"to a real local audio clip.", flush=True)
 
-    _model = model
+    return model
+
+
+def _ensure_loaded():
+    """Loads once, on first call. Deliberately NOT lazy-per-request like
+    STTEngine/LLMEngine's ensure_loaded() pattern in spirit is — but here
+    it's called eagerly at startup (see lifespan() below), not on first
+    request, so the service is already fast by the time anything real
+    hits it, not just from the second request onward."""
+    global _model
+    if _model is not None:
+        return
+    _model = _build_chatterbox_instance(TTS_ADAPTER_PATH, TTS_REFERENCE_AUDIO_PATH)
     print("✅ TTS service ready", flush=True)
 
 
@@ -163,6 +174,51 @@ app = FastAPI(title="Ooredoo TTS Service", lifespan=lifespan)
 
 class SynthesizeRequest(BaseModel):
     text: str
+
+
+class TestSynthesizeRequest(BaseModel):
+    text: str
+    adapter_path: str
+    reference_audio_path: str | None = None
+
+
+@app.post("/test")
+async def test_synthesize(request: TestSynthesizeRequest):
+    """NEW — backs the Inference Test feature for Chatterbox-architecture
+    runs (backend/app.py's POST /api/inference-test/tts/{run_id}, via
+    TTSClient.test_synthesize()). Builds a THROWAWAY instance from an
+    ARBITRARY adapter_path via _build_chatterbox_instance() — the same
+    function _ensure_loaded() uses for the resident _model — but never
+    reads or writes _model, TTS_ADAPTER_PATH, or TTS_REFERENCE_AUDIO_PATH.
+    The Voice Chatbot's own /synthesize path is completely unaffected by
+    calling this."""
+    reference_audio_path = request.reference_audio_path or TTS_REFERENCE_AUDIO_PATH
+    if not reference_audio_path or not Path(reference_audio_path).exists():
+        return JSONResponse(status_code=400, content={
+            "status": "error",
+            "message": "No reference_audio_path available for this test — pass one "
+                       "explicitly or set tts.reference_audio_path in "
+                       "configs/inference_config.yaml.",
+        })
+
+    test_model = None
+    try:
+        test_model = _build_chatterbox_instance(request.adapter_path, reference_audio_path)
+        import soundfile as sf
+        wav = test_model.generate(request.text, language_id="ar")
+        wav_np = wav.detach().cpu().numpy() if hasattr(wav, "detach") else wav
+
+        buf = io.BytesIO()
+        sf.write(buf, wav_np.squeeze(), test_model.sr, format="WAV")
+        buf.seek(0)
+        return StreamingResponse(buf, media_type="audio/wav")
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+    finally:
+        if test_model is not None:
+            del test_model
+        import gc
+        gc.collect()
 
 
 @app.post("/synthesize")

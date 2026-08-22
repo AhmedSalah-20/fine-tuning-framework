@@ -46,6 +46,9 @@
 
     <!-- 🟢 مشترك: Voice Chatbot -->
     <button class="menu-btn" onclick="switchTab('chatbot')"><i class="fas fa-comment-dots"></i> Voice Chatbot</button>
+
+    <!-- 🟢 مشترك: Inference Test — per l'encadrant, both roles always -->
+    <button class="menu-btn" onclick="switchTab('inference-test')"><i class="fas fa-vial"></i> Inference Test</button>
 </div>
             </div>
 
@@ -78,6 +81,7 @@
     <!-- 🟢 مشترك -->
     {% include 'components/overview.html' %}
     {% include 'components/chatbot.html' %}
+    {% include 'components/inference_test.html' %}
 
     <!-- ⚙️ خاص بالـ MLOps — CHANGED (per l'encadrant): Administrateur is now a superset. -->
     {% if user_role == 'mlops' or user_role == 'admin' %}

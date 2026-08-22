@@ -34,6 +34,7 @@ class SpeechT5Engine(BaseEngine):
     def __init__(
         self,
         config: dict,
+        model_id: Optional[str] = None,
         adapter_path: Optional[str] = None,
         reference_audio_path: Optional[str] = None,
         device: str = "cpu",
@@ -41,6 +42,14 @@ class SpeechT5Engine(BaseEngine):
     ):
         super().__init__(device=device)
         self.config = config
+        self.model_id_override = model_id  # NEW — same override mechanism
+                                            # STTEngine/LLMEngine already have;
+                                            # SpeechT5 never had one until the
+                                            # Inference Test feature needed it
+                                            # (a tested run's own adapter_config.json
+                                            # base_model_name_or_path is the real,
+                                            # authoritative source, not this config's
+                                            # default — see inference_test_service.py)
         self.adapter_path = adapter_path
         self.reference_audio_path = reference_audio_path
         self.max_length = max_length
@@ -56,7 +65,7 @@ class SpeechT5Engine(BaseEngine):
         from transformers import SpeechT5ForTextToSpeech, SpeechT5Processor, SpeechT5HifiGan
 
         model_cfg = self.config.get("model", {})
-        model_id = model_cfg.get("model_id", "microsoft/speecht5_tts")
+        model_id = self.model_id_override or model_cfg.get("model_id", "microsoft/speecht5_tts")
         vocoder_id = model_cfg.get("vocoder_id", "microsoft/speecht5_hifigan")
         print(f"Loading TTS base model: {model_id} (device={self.device})", flush=True)
 

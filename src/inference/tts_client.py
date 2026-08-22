@@ -74,6 +74,40 @@ class TTSClient:
         engine shares."""
         return self.synthesize(text)
 
+    def test_synthesize(self, adapter_path: str, text: str,
+                         reference_audio_path: str = None, timeout: float = 900.0) -> bytes:
+        """NEW (Inference Test feature) — calls tts_service's POST /test,
+        which builds a THROWAWAY Chatterbox instance from an ARBITRARY
+        adapter_path and discards it afterward. Never touches the resident
+        _model the Voice Chatbot's own synthesize()/synthesize_wav_bytes()
+        calls use — this is a genuinely separate remote endpoint, not a
+        parameterized version of synthesize() above. Same connection-error/
+        timeout handling as synthesize(), since it's the same kind of
+        potentially-slow, CPU-only remote call."""
+        try:
+            response = requests.post(
+                f"{self.service_url}/test",
+                json={"text": text, "adapter_path": adapter_path,
+                      "reference_audio_path": reference_audio_path},
+                timeout=timeout,
+            )
+        except requests.exceptions.ConnectionError as e:
+            raise RuntimeError(
+                f"Could not reach the TTS service at {self.service_url} for a "
+                f"test run — is tts_service/app.py running, in venv-chatterbox, "
+                f"on the right port? {e}"
+            ) from e
+        except requests.exceptions.Timeout as e:
+            raise RuntimeError(
+                f"TTS service test run at {self.service_url} didn't respond "
+                f"within {timeout}s. {e}"
+            ) from e
+
+        if response.status_code != 200:
+            raise RuntimeError(f"TTS service test run returned an error: {response.text}")
+
+        return response.content
+
     def refresh(self, adapter_path, reference_audio_path=None) -> None:
         """Part of tts_router.py's uniform TTS engine contract — a
         deliberate no-op here. tts_service (a separate process, its own
