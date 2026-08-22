@@ -248,10 +248,22 @@ class STTPipeline(BasePipeline):
             audio = batch[audio_col]
             
             # Extract features
+            # FIXED (2026-08-22, real gap found on the whisper-large-v3 Kaggle
+            # run, §7.11 — previously only worked around ad hoc on that
+            # session, never landed here): the feature extractor returns
+            # float32 by default. That's a non-issue for whisper-small/medium
+            # (80 mel channels), but whisper-large-v3's 128 channels roughly
+            # double the on-disk footprint per row — real Kaggle run filled
+            # the session's disk mid-save on an 11,065-row dataset. Safe to
+            # halve here regardless of model size: training already runs
+            # fp16=true unconditionally in both stt_config.yaml and
+            # stt_trainer.py's Seq2SeqTrainingArguments, so the data was
+            # always going to be cast to fp16 for the forward pass anyway —
+            # this just does it once, on disk, instead of on every batch.
             batch["input_features"] = self.processor.feature_extractor(
-                audio["array"], 
+                audio["array"],
                 sampling_rate=audio["sampling_rate"]
-            ).input_features[0]
+            ).input_features[0].astype(np.float16)
             
             # Tokenize labels
             batch["labels"] = self.processor.tokenizer(

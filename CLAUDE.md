@@ -1661,6 +1661,34 @@ does not, and can't, prove either fix's *own* original bug is resolved at this s
 exactly why both are still called out above as needing their real proof from the next Kaggle
 run rather than being marked fully closed on local evidence alone.
 
+**A third fix ported the same session, and a real bug found in it before it ever reached
+Kaggle**: §7.11 also documents a real, previously-notebook-only disk-space fix — casting Gold's
+`input_features` to fp16 on disk, since whisper-large-v3's 128 mel channels roughly double the
+per-row footprint and once genuinely filled a Kaggle session's disk mid-save. Ported into
+`stt_pipeline.py`'s `gold()` the same way as OI-32/OI-35. **Verifying it locally caught a real
+crash before it could repeat on Kaggle**: training a real 7-row dataset with fp16-cast
+`input_features` against the OI-35-fixed (fp32) model completed its training steps fine but
+crashed on the very first eval step — `RuntimeError: Input type (struct c10::Half) and bias
+type (float) should be the same`, inside Whisper's `conv1`. Root cause, confirmed by exactly
+where it landed: `Seq2SeqTrainer`'s `predict_with_generate=True` eval path calls
+`model.generate()`, which is **not** wrapped in the same autocast context `Trainer`'s own
+training forward/backward pass is — so a model holding fp32 weights (OI-35) fed fp16 input
+straight from disk hits a real, unmanaged dtype mismatch the moment eval runs, even though
+training itself never touches this path. §7.11's own text ("safe, since training already runs
+fp16: true regardless") turns out to only have been true for the *training* forward pass, not
+eval's `generate()` call — a real, previously-undocumented gap in that original finding.
+
+**Real fix, not a revert**: rather than give up the genuine disk-space win, decoupled on-disk
+storage dtype from what the model actually receives. `DataCollatorSpeechSeq2SeqWithPadding.
+__call__` (`stt_trainer.py`) now explicitly casts `batch["input_features"]` to `float()` right
+after padding — every batch reaching the model is fp32 regardless of whether the Gold dataset
+stored fp16 (new, space-efficient) or fp32 (any older, already-built dataset) input_features,
+matching this file's own §9 "Explicit is safer than relying on a checkpoint's own default"
+convention exactly. **Re-verified with the identical test that crashed**: same 7-row dataset,
+same fp32 model, same fp16-on-disk features — training AND both real eval checkpoints (real
+`eval_wer: 0.0` computed, not skipped) completed cleanly this time. This is the version that
+actually shipped — the fp16-cast-without-the-collator-fix version was never committed.
+
 ---
 
 # §8 Security / correctness notes

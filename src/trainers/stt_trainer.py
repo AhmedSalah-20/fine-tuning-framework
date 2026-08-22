@@ -79,6 +79,28 @@ class DataCollatorSpeechSeq2SeqWithPadding:
         input_features = [{"input_features": feature["input_features"]} for feature in features]
         batch = self.processor.feature_extractor.pad(input_features, return_tensors="pt")
 
+        # FIXED (2026-08-22) — real, reproduced-locally crash, found while
+        # verifying stt_pipeline.py's new on-disk fp16 cast for
+        # input_features (real disk-space fix for whisper-large-v3's 128 mel
+        # channels, see that file's own comment): `RuntimeError: Input type
+        # (struct c10::Half) and bias type (float) should be the same,
+        # thrown inside Whisper's conv1 during Seq2SeqTrainer's eval-time
+        # .generate() call specifically — predict_with_generate=True's
+        # generation path is NOT wrapped in the same autocast context as the
+        # normal train() forward/backward, so a model loaded in fp32 (OI-35)
+        # fed fp16 input_features straight from a fp16-on-disk Gold dataset
+        # hits a hard, unmanaged dtype mismatch at the very first conv layer.
+        # Training steps themselves never hit this (Trainer's own forward
+        # pass IS autocast-wrapped) — only eval did, confirmed by the crash
+        # landing exactly on the first eval step. Real fix: decouple on-disk
+        # storage dtype from what the model actually receives — always cast
+        # up to fp32 here, after padding, regardless of whether the Gold
+        # dataset stored fp16 (new, disk-efficient) or fp32 (older runs,
+        # still supported) input_features. Keeps the real disk-space win from
+        # the Gold-side fix while never trusting storage dtype to already
+        # match what the model needs.
+        batch["input_features"] = batch["input_features"].float()
+
         # labels: longueur variable — vrai padding nécessaire, via le
         # tokenizer. Le wrap en {"input_ids": ...} est OBLIGATOIRE: c'est
         # précisément le nom de clé que tokenizer.pad() exige — l'ancien
