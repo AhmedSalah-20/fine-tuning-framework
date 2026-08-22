@@ -5,7 +5,8 @@ voice assistant — speech-to-text, a chat LLM, and text-to-speech, each fine-tu
 base models and served through one web interface.
 
 Built as a FastAPI + Jinja2 + vanilla-JS app — no frontend framework, no build step. Two
-roles: **Administrateur** (user management) and **MLOps Engineer** (everything else below).
+roles: **Administrateur** (everything — user management plus every MLOps Engineer capability)
+and **MLOps Engineer** (everything below except user management).
 
 ---
 

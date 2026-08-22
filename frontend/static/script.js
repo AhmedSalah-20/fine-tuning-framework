@@ -413,7 +413,7 @@ async function loadLoraConfig(pipelineType) {
         const runsData = await runsRes.json();
 
         if (data.status !== 'success') {
-            statusEl.innerHTML = "❌ " + (data.message || "Could not load config");
+            statusEl.innerHTML = "❌ " + (data.detail || data.message || "Could not load config");
             statusEl.style.color = "#dc2626";
             return;
         }
@@ -831,7 +831,7 @@ async function launchOptuna(event) {
             startRealTrainingStream(pipelineType);  // reuse the existing SSE connection
             startOptunaPollling(pipelineType, nTrials);
         } else {
-            statusEl.innerHTML = `❌ ${data.message || 'Failed to start Optuna.'}`;
+            statusEl.innerHTML = `❌ ${data.detail || data.message || 'Failed to start Optuna.'}`;
             statusEl.style.color = "#dc2626";
         }
     } catch (err) {
@@ -905,7 +905,7 @@ async function stopOptuna(pipelineType) {
     const data = await res.json();
     const statusEl = document.getElementById('lora-status-text');
     if (statusEl) {
-        statusEl.innerHTML = `⏹ ${data.message || 'Optuna stopped.'}`;
+        statusEl.innerHTML = `⏹ ${data.detail || data.message || 'Optuna stopped.'}`;
         statusEl.style.color = "#6b7280";
     }
 }
@@ -2504,7 +2504,7 @@ async function loadBenchmarkRuns() {
     try {
         const res = await fetch(`/api/benchmarking/runs/${benchmarkState.modelType}`);
         const data = await res.json();
-        if (data.status !== 'success') throw new Error(data.message || 'Réponse inattendue');
+        if (data.status !== 'success') throw new Error(data.detail || data.message || 'Réponse inattendue');
 
         benchmarkState.runs = data.runs || [];
         if (benchmarkState.selected.length === 0) {
@@ -2633,7 +2633,7 @@ async function refreshBenchmarkComparison() {
                   + `?run_ids=${encodeURIComponent(benchmarkState.selected.join(','))}`;
         const res = await fetch(url);
         const data = await res.json();
-        if (data.status !== 'success') throw new Error(data.message || 'Comparaison impossible');
+        if (data.status !== 'success') throw new Error(data.detail || data.message || 'Comparaison impossible');
 
         benchmarkState.comparison = data;
         empty.style.display = 'none';
@@ -2950,7 +2950,7 @@ async function loadSystemOverview() {
     try {
         const res = await fetch('/api/system/overview');
         const data = await res.json();
-        if (data.status !== 'success') throw new Error(data.message || 'Réponse inattendue');
+        if (data.status !== 'success') throw new Error(data.detail || data.message || 'Réponse inattendue');
 
         renderHardware(data.hardware);
         renderDatasetList(data.datasets);

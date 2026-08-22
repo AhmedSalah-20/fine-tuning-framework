@@ -13,7 +13,7 @@
 > it instead of re-explaining it. No factual content removed — section numbers §1—§13
 > preserved, cross-references still resolve. Last content update: **2026-08-20** — real
 > `README.md`/`docs/PRACTICAL_GUIDE.md` written (OI-19 closed); OI-46's TTS adapter-mismatch
-> bug fixed and proven live against all three real cases, with one honest remaining gap (OI-49);
+> bug fixed and proven live against all three real cases, including its deploy-time half (OI-49);
 > Executive Overview rebuilt into a fully verified real dashboard; SpeechT5 and Chatterbox both
 > reached full local parity; the Voice Chatbot (§5.6) confirmed genuinely complete end to end;
 > see §7.12—§7.19 and the session entries at the end of §13.
@@ -58,10 +58,9 @@
    `transformers`/`peft`/`trl`/`accelerate`/`datasets`/`huggingface_hub`/`speechbrain`/
    `safetensors` (OI-15, OI-39) — don't lose this project's hard-won pin history when that
    happens.
-4. ✅ OI-13 (SSE single-reader) and OI-14 (plaintext passwords, no server-side role check)
-   — both closed 2026-08-21, real fixes proven against the live server (§0.3). **Then** OI-49
-   (TTS deploy's architecture check only runs at `tts_service` startup, not at deploy time —
-   §7.19) remains — a real, bounded engineering problem, not a research question.
+4. ✅ OI-13 (SSE single-reader), OI-14 (plaintext passwords, no server-side role check), and
+   OI-49 (TTS deploy-time architecture check) — all closed, real fixes proven against the live
+   server / a real test (§0.3). Nothing left in this specific list.
 5. **Then** Kaggle scale-up for TTS, both architectures — the same step STT and LLM already
    took after their own local proof. Chatterbox's local tooling (§7.15) is written specifically
    to carry over: `chatterbox_sweep.py`'s three modes are the same commands Kaggle would run,
@@ -110,7 +109,7 @@ closed item lives in §7 — this list is deliberately short, not a second copy 
 |---|---|---|
 | **OI-12** | `GridSearchRunner` is hard-sequential by design | Still one cell at a time even on a multi-GPU server |
 | **OI-13** | ✅ Closed (2026-08-21) — `TrainingRunner` used one shared `queue.Queue`; a live-tail `get_nowait()` CONSUMES each frame, so two browser tabs on the same run split the stream between them instead of both seeing everything. `history`/`replay()` were already safe (read-only under a lock) — only the live tail was single-reader. Fixed: `subscribe()`/`unsubscribe()` give each SSE connection its own private queue; `_enqueue()` fans every frame out to all of them, dropping-oldest per subscriber independently so one slow tab can't starve another. Proven with a real test: two subscribers on one runner each received the identical full 5-frame stream, and `unsubscribe()` cleanly stopped one without affecting the other. | `training_runner.py`, `backend/app.py` |
-| **OI-14** | ✅ Closed (2026-08-21) — two real, live gaps, not just "should harden eventually": (1) 5 of 7 user-management routes (`/api/users` GET, `/status`/`edit`/`delete` PUT/DELETE, `/{email}` DELETE) had **zero** server-side check at all — any unauthenticated request could delete a user or grant themselves Administrateur via `/api/users/edit`. (2) Every pipeline/training/benchmarking/deploy route (~21) had no role check either — the frontend only ever hid tabs, never enforced anything server-side. Fixed: `verify_admin()` generalized into `require_role()`; `require_admin`/`require_mlops`/`require_any_role` now gate every route by the real Administrateur-vs-MLOps-Engineer split (`PRACTICAL_GUIDE.md`'s: Administrateur = user management only, MLOps Engineer = everything else). Passwords hashed via `werkzeug.security` (`generate_password_hash`/`check_password_hash`), with a lazy migration on login — a legacy plaintext match gets rehashed and saved in place, no bulk script, no forced reset. `script.js` patches `window.fetch` globally once to attach `X-User-Email` (from the same `localStorage.userEmail` `login.html` already sets) rather than editing ~25 individual call sites; the one route using `EventSource` (which can't set custom headers) authenticates via a `?user_email=` query param instead. **Proven against the real running server with the two real existing accounts**, not synthetic ones: unauthenticated → 401 on both route classes; Administrateur → 403 on an MLOps route, 200 on an admin route; MLOps Engineer → the reverse; both real plaintext passwords in `users_db.json` confirmed migrated to real `scrypt:` hashes on first login, and a second login against the now-hashed value still succeeded (proves the hash-check path, not just plaintext fallback); wrong password → 401; SSE stream with no auth → 401, with `?user_email=` → passes auth (404, no active run, as expected). | `backend/app.py`, `frontend/static/script.js`, `requirements.txt` |
+| **OI-14** | ✅ Closed (2026-08-21) — two real, live gaps, not just "should harden eventually": (1) 5 of 7 user-management routes (`/api/users` GET, `/status`/`edit`/`delete` PUT/DELETE, `/{email}` DELETE) had **zero** server-side check at all — any unauthenticated request could delete a user or grant themselves Administrateur via `/api/users/edit`. (2) Every pipeline/training/benchmarking/deploy route (~21) had no role check either — the frontend only ever hid tabs, never enforced anything server-side. Fixed: `verify_admin()` generalized into `require_role()`; `require_admin`/`require_mlops`/`require_any_role` now gate every route by the real Administrateur-vs-MLOps-Engineer split (`PRACTICAL_GUIDE.md`'s: Administrateur = user management only, MLOps Engineer = everything else). Passwords hashed via `werkzeug.security` (`generate_password_hash`/`check_password_hash`), with a lazy migration on login — a legacy plaintext match gets rehashed and saved in place, no bulk script, no forced reset. `script.js` patches `window.fetch` globally once to attach `X-User-Email` (from the same `localStorage.userEmail` `login.html` already sets) rather than editing ~25 individual call sites; the one route using `EventSource` (which can't set custom headers) authenticates via a `?user_email=` query param instead. **Proven against the real running server with the two real existing accounts**, not synthetic ones: unauthenticated → 401 on both route classes; Administrateur → 403 on an MLOps route, 200 on an admin route; MLOps Engineer → the reverse; both real plaintext passwords in `users_db.json` confirmed migrated to real `scrypt:` hashes on first login, and a second login against the now-hashed value still succeeded (proves the hash-check path, not just plaintext fallback); wrong password → 401; SSE stream with no auth → 401, with `?user_email=` → passes auth (404, no active run, as expected). **Role model changed 2026-08-22, per the internship supervisor's explicit instruction**: Administrateur is now a superset — sees and can do everything MLOps Engineer can, PLUS user management (unchanged, still Administrateur-exclusive). MLOps Engineer's own access is unchanged. `require_mlops` is now an alias for `require_any_role` (one definition, so the two names can't drift apart) — every route already gated by it picks up the change with zero per-route edits. `frontend/templates/index.html`'s Jinja role-gating (both the sidebar buttons and the actual `{% include %}` blocks — a role that doesn't pass the check never gets that HTML rendered at all, not just hidden) updated the same way: `user_role == 'mlops'` → `user_role == 'mlops' or user_role == 'admin'` for the MLOps-only sections; the admin-only User Management section is untouched. Re-verified with a real, isolated test (importing `backend.app` directly, not hitting the live server) against both real accounts: Administrateur now allowed on both `require_admin` and `require_mlops`; MLOps Engineer still blocked (403) on `require_admin`, still allowed on `require_mlops`. **Real operational gotcha hit and confirmed live during rollout, worth recording**: right after this deploy, the Administrateur account's sidebar immediately showed the new tabs (Data Pipeline, Benchmarking, etc.) on a plain browser refresh — Jinja2Templates re-reads `index.html` from disk on every request, no server restart needed for that half — but every one of those tabs' own API calls still 403'd with the exact real error text (`"Accès refusé pour ce rôle."`, correctly surfaced thanks to the same-day frontend error-message fix below) until the actual Python process was stopped and restarted. Python doesn't hot-reload its own already-loaded module code — `require_mlops`'s new definition only takes effect in a fresh process. Confirmed fully working live, by the account owner, immediately after a real restart. | `backend/app.py`, `frontend/static/script.js`, `frontend/templates/index.html`, `requirements.txt` |
 
 ### ⏸️ Known-unfinished, scheduled
 
@@ -142,7 +141,7 @@ closed item lives in §7 — this list is deliberately short, not a second copy 
 | **OI-46** | ✅ Closed for the load-time case (2026-08-20) — real, live bug, not theoretical. Benchmarking's Deploy button writes to `inference_config.yaml`'s shared `tts.adapter_path` with no architecture check; `tts_service.py` (hardcoded to Chatterbox's T3) loaded a mismatched SpeechT5 adapter via `PeftModel.from_pretrained()` with **zero errors**, only a `UserWarning: Found missing adapter keys` — every LoRA matrix stayed at its untrained initialization, serving audio from the base model with no visible sign anything was wrong. **Real fix, matching the same explicit-record pattern already proven for Gold datasets (`gold_metadata.json`, §7.12):** both TTS trainers' `save_model()` now write a real `architecture.json` alongside the adapter; `tts_service.py` checks it before loading, refusing loudly (`RuntimeError`, service won't start) on a confirmed mismatch — doesn't require the file to exist, so pre-fix adapters (including the real Kaggle Chatterbox one in current use) still load, with an honest warning instead of a false refusal. **Proven against the real running service, all three branches**: a deliberate mismatch produced the real crash and correct message; the real, unrecorded Chatterbox adapter reverted cleanly with the expected warning; a fresh post-fix adapter's own refusal in the first case is itself proof the writing side works. **Remaining, real, acknowledged gap — OI-49**, not closed here: the check only runs at `tts_service` *startup*, not at deploy time. | `tts_service/app.py`, `speecht5_trainer.py`, `chatterbox_trainer.py`, `configs/inference_config.yaml` | §7.16, §7.19 |
 | **OI-47** | Real, unexplained quality signal from the first live end-to-end Voice Chatbot test with the genuine Kaggle-trained Chatterbox adapter: the model's own repetition-safety-net (`alignment_stream_analyzer`) fired and forced an early EOS at 477 of 1000 possible generation steps — less than halfway. Not a crash, and audio still generated successfully, but a real signal about this specific adapter's output stability worth investigating before treating current output quality as representative of what more Kaggle training would produce. | Chatterbox inference (`tts_service`) | §7.16 |
 | **OI-48** | Operational, real, and repeated three times in one session, not a one-off: a manual `script.js` edit can appear correctly made in the editor — visible, saved-looking — without actually persisting to the file the running server reads. Caught only via direct browser DevTools inspection (typing a function/hook name with no parens to print its real, current, running content) after two separate features (`window.onload`'s init hook, `switchTab()`'s re-fetch hook) silently didn't take effect on the first attempt. Real diagnostic ladder worth reusing, not just the fix: confirm a function exists → call it directly and watch the page → hit the backend endpoint directly, bypassing all rendering → call the real render functions directly with real data → inspect the actual live content of the specific hook believed edited. That order isolates "never written," "written but not saved," and "saved but not wired" as different failures before assuming which one a given symptom means. No code fix exists for this — it's an editor/save-discipline lesson, not a bug in this project's own files. | Local dev workflow | §7.17 |
-| **OI-49** | Real, acknowledged gap left by OI-46's fix, not a new bug — the architecture check only runs when `tts_service` *starts up*. Deploying a mismatched TTS run through Benchmarking while the service is already running still succeeds silently; the mismatch is only caught on the *next* restart, whenever that happens. Hasn't bitten anyone in practice — a restart always immediately follows a deploy to actually hear the change — but it's a real, structural gap. Full fix: a second check in `backend/app.py`'s `/api/deploy/tts` route, reading the run's own `architecture.json` before writing to `inference_config.yaml`, refusing the deploy immediately rather than waiting for a restart to discover it. | `backend/app.py` (`/api/deploy/tts`) | §7.19 |
+| **OI-49** | ✅ Closed (2026-08-20, confirmed still correct and re-verified 2026-08-22) — the deploy-time half of OI-46's fix. `deployment_service.deploy_run()` now checks the run's own `architecture.json` against `config_manager.AVAILABLE_TARGET_MODULES["tts"]` (the one real source of truth for known TTS architectures, not a second hardcoded copy) BEFORE writing to `inference_config.yaml` — a mismatched or unknown architecture raises `RuntimeError` immediately, refusing the deploy rather than waiting for `tts_service`'s next restart to discover it. Same "absent record = proceed" rule as OI-46's load-time check: an adapter with no `architecture.json` (every pre-fix adapter) still deploys. `backend/app.py`'s `/api/deploy/{model_type}` route catches `RuntimeError` and returns a clean `400`, not a raw crash. **Re-verified 2026-08-22** with a real test against `deployment_service.deploy_run()` directly (not just reading the code): an unknown architecture (`"mms"`) was refused with zero write to `inference_config.yaml`; a run with no `architecture.json` proceeded; a run with a known architecture (`speecht5`) proceeded; the real config file was confirmed byte-identical before/after. This entry had drifted stale in an earlier restored copy of this file — the code was already ahead of the documentation. | `deployment_service.py`, `backend/app.py` (`/api/deploy/{model_type}`) | §7.19 |
 
 
 ---
@@ -152,8 +151,10 @@ closed item lives in §7 — this list is deliberately short, not a second copy 
 Internship project at **Ooredoo Tunisia**: a reusable internal framework to fine-tune
 open-source models (LLM, STT, TTS) on **Tunisian Darija**, with LoRA/QLoRA, experiment
 tracking, and objective benchmarking. Role-based web app (FastAPI + Jinja2 + vanilla JS):
-**Administrateur** (user management, voice chatbot) and **MLOps Engineer** (data pipeline,
-LoRA config, training, benchmarking, voice chatbot). Datasets aren't proprietary Ooredoo
+**Administrateur** (everything — user management PLUS every MLOps Engineer capability, a
+superset since 2026-08-22, §0.3 OI-14) and **MLOps Engineer** (data pipeline, LoRA config,
+training, benchmarking, voice chatbot, executive overview — everything except user
+management). Datasets aren't proprietary Ooredoo
 data — LLM (Darja text) is intern-generated; STT/TTS Darija datasets are sourced externally
 (§11).
 
@@ -1505,29 +1506,28 @@ isolation:**
    writing side works (there was a real, correct value to refuse). Direct confirmation available
    any time via `Get-Content outputs\adapters\tts\{run_id}\architecture.json`.
 
-**A real, acknowledged gap remains — worth stating plainly rather than calling this fully
-closed (OI-49, new):** the check above only runs when `tts_service` *starts up*. If a
-mismatched run gets deployed through Benchmarking while the service is already running, the
-deploy itself still succeeds silently — nothing catches the mismatch until the *next* restart,
-whenever that happens. In practice this hasn't bitten anyone, because a restart always
-immediately follows a deploy to actually hear the change — but it's a real, structural gap, not
-a hypothetical one. The fuller fix would be a second check at deploy time itself —
-`backend/app.py`'s `/api/deploy/tts` route reading the run's own `architecture.json` before
-writing to `inference_config.yaml`, refusing the deploy immediately rather than waiting for a
-restart to discover it. Genuinely separate, smaller piece of work — not done here.
+**The remaining gap this section originally flagged as open (OI-49) is now closed too, same
+day:** `deployment_service.deploy_run()` checks the run's own `architecture.json` against
+`config_manager.AVAILABLE_TARGET_MODULES["tts"]` before ever writing to
+`inference_config.yaml` — an unknown or mismatched architecture raises `RuntimeError`
+immediately, and `backend/app.py`'s `/api/deploy/{model_type}` route catches it as a clean
+`400`, not a crash. Same "absent record = proceed" rule as the load-time check above. This
+closes the deploy-time half described just above — a mismatched run deployed through
+Benchmarking while `tts_service` is already running is now refused at the deploy click itself,
+not discovered on the next restart.
 
 **Bonus, unplanned finding while in `chatterbox_trainer.py`:** its `inference()` method's error
 message still pointed at `tts_engine.py` as "not built yet" — stale since §7.16 confirmed that
 file was never needed (`tts_client.py` covers the role instead). Corrected in passing,
 comment-only, no behavior change.
 
-**Update, 2026-08-21 — the OI-49 gap is now real and live, not hypothetical:** confirmed today
-that `inference_config.yaml`'s shared `tts.adapter_path` currently points at the SpeechT5
-adapter, and `tts_service` genuinely refuses to start because of it (`RuntimeError`, exact
-message as described above). There is currently no real Chatterbox adapter available locally
-to redeploy and re-verify the "already-running, deploy-time" half of this gap — that test is
-blocked on the Kaggle Chatterbox run in progress (§0.2 item 5) being downloaded locally. See
-§13, 2026-08-21 entry.
+**Re-verified 2026-08-22**, in a later session working from a restored copy of this file that
+had gone stale and still described OI-49 as open (the code had moved ahead of that snapshot):
+ran a real test directly against `deployment_service.deploy_run()` — an unknown architecture
+(`"mms"`) was refused with zero write to the real `inference_config.yaml`; a run with no
+`architecture.json` proceeded; a run with a known architecture (`speecht5`) proceeded; the real
+config file was confirmed byte-identical before and after the whole test. Genuinely closed, not
+just documented as closed.
 
 ---
 
@@ -1744,10 +1744,9 @@ Dockerfile, GitHub Actions, README (✅ OI-19 closed, §7.18), and pinning
 `transformers`/`peft`/`trl`/`accelerate`/`datasets`/`huggingface_hub`/`speechbrain`/
 `safetensors` (OI-15, OI-39 — real crashes traced to this several times now). A
 `venv-chatterbox`-specific `requirements.txt` now exists (`tts_service/requirements.txt`).
-Under the enterprise-deployment goal, OI-13/OI-14 also belong here or earlier — as does OI-46
-(TTS deploy has no architecture check before loading an adapter, closed for the load-time
-case §7.19, real live bug hit and manually worked around originally, remaining deploy-time
-gap tracked as OI-49).
+Under the enterprise-deployment goal, OI-13/OI-14 belong here or earlier — both closed
+2026-08-21. OI-46 (TTS deploy has no architecture check before loading an adapter) is fully
+closed too, both halves: load-time (§7.19) and deploy-time (OI-49, §7.19).
 
 ---
 
@@ -2006,3 +2005,57 @@ Dated index only — full mechanism for any entry lives in §7 or §0.3, not rep
   rejection, and the SSE route's query-param auth path). OI-14 alone touched ~28 routes —
   done mechanically, one at a time, verified complete via a script scanning every `@app.`
   decorator for a real auth dependency before calling it done, not assumed from memory.
+  (7) Repo hygiene pass: `backend/users_db.json` (real user PII + password hashes — the plain
+  password had already been pushed to the real GitHub remote,
+  `OT-Summer-internship-26/ooredoo-ai-framework`, in the repo's own Initial commit, a real
+  exposure not yet resolved as of this writing), `optuna_studies.db`, `mlruns/0/meta.yaml`, and
+  `frontend/static/generated_audio/*.wav` all untracked from git (kept on disk, `.gitignore`
+  updated); `backend/users_db.example.json` added as the bootstrap-shape reference; the
+  top-level `static/` directory deleted outright — a dead fossil from an old, already-fixed
+  `output_dir` bug (`app.py`'s own comment on `/api/tts/synthesize` documents it), unreferenced
+  by any real code path, not just untracked output. `data/llm/chatml_darja.json` — the real,
+  irreplaceable intern-generated LLM dataset (§11) — was being silently excluded by the blanket
+  `data/` rule and is now actually tracked; a fresh clone could not have run the LLM pipeline at
+  all before this. Pushed as two commits (`42752cf`, `f24b3d5`) to `origin/main`.
+- **2026-08-22** — OI-49 re-verified, not re-fixed: picked up as the next open item, and turned
+  out to already be closed in the real code (`deployment_service.deploy_run()`, dated
+  2026-08-20 in its own comments) — the restored copy of this file (2026-08-21 entry above) had
+  gone stale and still described it as open, a real instance of the document lagging the code
+  rather than the other way around. Confirmed with a real test directly against
+  `deploy_run()`, not just re-reading the source: an unknown architecture (`"mms"`) refused
+  with zero write to the real `inference_config.yaml`; a run with no `architecture.json`
+  proceeded (the correct "absent record" behavior); a run with a known architecture
+  (`speecht5`) proceeded; the real config file confirmed byte-identical before and after.
+  §0.3, §7.19 updated to reflect the real, current, closed state.
+- **2026-08-22 (continued)** — Real Chatterbox Grid Search kicked off on Kaggle
+  (`--mode grid --dataset-run-id tts_20260821_200545_b37e29`), the natural next step now that
+  the single run (§0.2, prior session) completed for real: 130/130 steps, `eval_loss`
+  0.9952→4.2779 trending down cleanly across 6 real eval points, zero crashes — the first time
+  `chatterbox_sweep.py`'s core `run_one_trial()` (the same function grid/optuna call in a loop)
+  has run on real hardware at all, previously only verified against a mock trainer. Grid Search
+  itself in progress as of this writing — cell 1 of 4 confirmed alive and progressing normally
+  (a live "stuck at step 5" concern turned out to just be slow between 5-step log intervals on
+  this model size, not an actual stall — resolved once step 10 printed). Separately: a real
+  browser-cache issue (OI-48's exact pattern again) caused a 401 on admin routes right after the
+  OI-14 deploy — diagnosed correctly via the already-fixed error-surfacing, resolved by a hard
+  refresh, not a code bug. **A real, second-order bug found while diagnosing that**: 6 places in
+  `script.js` checked `data.status !== 'success'` and fell back to `data.message`, but FastAPI's
+  own `HTTPException` returns `{"detail": ...}`, not `{"message": ...}` — so every one of
+  `require_role()`'s real auth-failure reasons (introduced by OI-14, the same day) was getting
+  silently swallowed and replaced with a generic fallback string across Data Pipeline config
+  loading, Optuna start/stop, Benchmarking runs/compare, and Executive Overview. Worst instance:
+  `stopOptuna()`'s fallback (`'Optuna stopped.'`) would have shown as a false success message on
+  an actual auth failure. Fixed all 6 to check `data.detail || data.message || ...`, matching a
+  pattern already correctly used at one other call site in the same file (user deletion) — the
+  fix itself is what then correctly surfaced `"Accès refusé pour ce rôle."` for real, letting
+  the actual role-model change below get diagnosed and confirmed quickly instead of guessed at.
+- **2026-08-22 (continued) — role model changed, per the internship supervisor's explicit
+  instruction**: full detail in OI-14's own §0.3 entry above, not repeated here. Short version:
+  Administrateur is now a superset of MLOps Engineer (everything, plus user management);
+  MLOps Engineer unchanged. Hit one real, genuinely instructive deployment gotcha along the
+  way: Jinja2Templates re-reads `index.html` from disk per request (so the sidebar's new tabs
+  appeared on a plain refresh, no restart), but `require_mlops`'s new Python definition needed
+  an actual process restart to take effect (Python doesn't hot-reload its own loaded module
+  code) — the gap between those two produced a real, confusing intermediate state (new tabs
+  visible, every one of them 403'ing) before the restart, now confirmed fully resolved live by
+  the account owner.

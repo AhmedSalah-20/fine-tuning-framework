@@ -410,8 +410,15 @@ verify_admin = require_role("Administrateur")  # kept under its original name �
                                                 # existing Depends(verify_admin) call
                                                 # sites need no change
 require_admin = verify_admin
-require_mlops = require_role("MLOps Engineer")
+# CHANGED (per l'encadrant's explicit instruction): Administrateur is now a superset —
+# everything MLOps Engineer can do, PLUS user management (require_admin above, unchanged,
+# stays Administrateur-only). MLOps Engineer's own access is unchanged: everything except
+# user management. require_mlops therefore now allows both roles, same set require_any_role
+# already covers — aliased, not a second require_role(...) call, so the two names can't
+# silently drift apart later. Every one of the ~21 routes already gated by
+# Depends(require_mlops) picks this up with zero changes at the route level.
 require_any_role = require_role("Administrateur", "MLOps Engineer")
+require_mlops = require_any_role
 
 
 def audio_to_base64(audio_array, sampling_rate) -> str:

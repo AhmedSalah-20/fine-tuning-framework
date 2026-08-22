@@ -11,9 +11,11 @@ Assumes the app is already installed and running — see the main `README.md` if
 
 Two roles, chosen at login:
 
-- **Administrateur** — user management.
-- **MLOps Engineer** — everything below: Data Pipeline, LoRA & Quantization, Active Training,
-  Benchmarking, Voice Chatbot, Executive Overview. This guide covers the MLOps Engineer role.
+- **Administrateur** — everything: user management, plus every MLOps Engineer capability below.
+- **MLOps Engineer** — everything below except user management: Data Pipeline, LoRA &
+  Quantization, Active Training, Benchmarking, Voice Chatbot, Executive Overview. This guide
+  covers those tabs — an Administrateur account sees the identical workflow for all of them,
+  plus its own separate User Management panel.
 
 ---
 

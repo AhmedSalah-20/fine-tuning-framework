@@ -29,8 +29,10 @@
         <span class="active-dot"></span>
     </button>
 
-    <!-- ⚙️ خاص بالـ MLOps Engineer -->
-    {% if user_role == 'mlops' %}
+    <!-- ⚙️ خاص بالـ MLOps Engineer — CHANGED (per l'encadrant): Administrateur is now a
+         superset, sees everything MLOps Engineer sees, PLUS User Management below.
+         MLOps Engineer's own access is unchanged: everything except User Management. -->
+    {% if user_role == 'mlops' or user_role == 'admin' %}
         <button class="menu-btn" onclick="switchTab('pipeline')"><i class="fas fa-database"></i> Data Pipeline</button>
         <button class="menu-btn" onclick="switchTab('config')"><i class="fas fa-cog"></i> LoRA & Quantization</button>
         <button class="menu-btn" onclick="switchTab('training')"><i class="fas fa-rocket"></i> Active Training</button>
@@ -77,8 +79,8 @@
     {% include 'components/overview.html' %}
     {% include 'components/chatbot.html' %}
 
-    <!-- ⚙️ خاص بالـ MLOps -->
-    {% if user_role == 'mlops' %}
+    <!-- ⚙️ خاص بالـ MLOps — CHANGED (per l'encadrant): Administrateur is now a superset. -->
+    {% if user_role == 'mlops' or user_role == 'admin' %}
         {% include 'components/pipeline.html' %}
         {% include 'components/config.html' %}
         {% include 'components/training.html' %}
