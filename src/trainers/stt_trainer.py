@@ -170,7 +170,23 @@ class STTTrainer(BaseTrainer):
         # n'est problématique QUE quand il est présent, valeur None comprise
         # — donc on ne le construit plus du tout si Flash Attention n'est pas
         # demandé, au lieu de le passer explicitement à None.
-        from_pretrained_kwargs = {"quantization_config": quant_cfg}
+        # FIXED (2026-08-22, OI-35) — real, confirmed Kaggle crash, previously
+        # only patched at the notebook level (`.float()` after load), never in
+        # this file. torch_dtype was never set explicitly here, so the model
+        # loaded in whatever dtype its own Hub checkpoint happens to be —
+        # worked by luck on whisper-small (an fp32 checkpoint), but
+        # whisper-large-v3's checkpoint is natively fp16, and input_features
+        # always arrives fp32 through DataCollatorSpeechSeq2SeqWithPadding
+        # above — a deterministic crash on the very first conv layer,
+        # regardless of hyperparameters. Explicit fp32 here (matching HF's own
+        # standard fine-tuning practice: load full-precision weights, let
+        # Seq2SeqTrainingArguments(fp16=train_cfg["fp16"]) below handle actual
+        # mixed-precision casting during training via autocast) fixes this for
+        # every Whisper size, not just the ones that happened to already ship
+        # fp32 weights. See CLAUDE.md §9's "Explicit is safer than relying on
+        # a checkpoint's own default" convention — this was the exact gap it
+        # was written to prevent.
+        from_pretrained_kwargs = {"quantization_config": quant_cfg, "torch_dtype": torch.float32}
         if model_cfg.get("use_flash_attention_2"):
             from_pretrained_kwargs["attn_implementation"] = "flash_attention_2"
 
@@ -354,6 +370,32 @@ class STTTrainer(BaseTrainer):
             compute_metrics=self.compute_metrics,
             callbacks=getattr(self, "callbacks", None) or None,   # <-- Phase 3
         )
+
+        # FIXED (2026-08-22, OI-32) — same real, confirmed Kaggle bug
+        # llm_trainer.py's train() already patches around (see that file's own
+        # long comment for the full mechanism): Kaggle's "GPU T4 x2" makes 2
+        # real physical GPUs visible, and something in accelerate's own device
+        # counting wraps the model in torch.nn.DataParallel at training time
+        # regardless of CUDA_VISIBLE_DEVICES/WORLD_SIZE/RANK restrictions set
+        # at the top of the notebook — confirmed for STT specifically via a
+        # real sweep hitting "ReduceAddCoalesced"/"gather along dimension 0"
+        # in its own traceback. Previously only patched at the notebook level,
+        # never in this file — ported verbatim (modifying DataParallel's own
+        # methods in place, not reassigning torch.nn's reference to the class,
+        # since some importers already hold their own reference by the time
+        # this runs). This project never wants DataParallel anywhere — real
+        # multi-GPU support already exists via distributed_training.py's
+        # DeepSpeed/FSDP path — so blocking it unconditionally is safe here
+        # exactly as it is in llm_trainer.py.
+        def _no_op_dp_init(dp_self, module, device_ids=None, output_device=None, dim=0):
+            torch.nn.Module.__init__(dp_self)
+            dp_self.module = module
+
+        def _no_op_dp_forward(dp_self, *args, **kwargs):
+            return dp_self.module(*args, **kwargs)
+
+        torch.nn.DataParallel.__init__ = _no_op_dp_init
+        torch.nn.DataParallel.forward = _no_op_dp_forward
 
         trainer.train()
         return trainer

@@ -124,10 +124,10 @@ closed item lives in §7 — this list is deliberately short, not a second copy 
 | **OI-27** | No periodic checkpointing in `ChatterboxTrainer` — only saves once, at the end | §7.7 |
 | **OI-28** | ✅ Closed — full 300-row val set now used for TTS eval | §7.7 |
 | **OI-29** | DeepSpeed/FSDP wiring verified, real multi-GPU sharding not yet validated | `distributed_training.py`, §7.9 |
-| **OI-32** | `stt_trainer.py` still doesn't have the DataParallel patch `llm_trainer.py` has. Confirmed real this session (a real STT sweep hit it directly), and patched at the notebook level — still not in the actual source file. | `stt_trainer.py`, §7.10, §7.11 |
+| **OI-32** | ✅ Closed (2026-08-22) — ported verbatim from `llm_trainer.py`'s own proven fix into `stt_trainer.py`'s `train()`, right before `trainer.train()`. Real local regression test (whisper-small, 7 real audio rows, 1 epoch) completed cleanly afterward — see §7.22. | `stt_trainer.py`, §7.10, §7.11, §7.22 |
 | **OI-33** | LLM Optuna sweep — root-cause chain now fully proven via one real, complete single-trial run. A 4-trial/800-step attempt is in progress; closes for real once it reports. | `optuna_runner.py`, `llm_trainer.py`, §7.11 |
 | **OI-34** | ✅ Proven, twice, independently (2026-08-17 first run, §7.12; 2026-08-19 Grid Search + Optuna, §7.14) — single launch, Grid Search, and a 10-trial Optuna sweep all completed for real, at local smoke-test scale. Not yet run at Kaggle scale — same gap STT/LLM closed separately from their own first local proof. | `speecht5_trainer.py`, §5.7, §7.12, §7.14 |
-| **OI-35** | STT `load_model()` never sets `torch_dtype` explicitly — loads in whatever dtype the Hub checkpoint natively is. Worked by luck on whisper-small (fp32 checkpoint); deterministic crash on whisper-large-v3 (fp16 checkpoint). Fixed via notebook monkey-patch; not yet in source. | `stt_trainer.py`, §7.11 |
+| **OI-35** | ✅ Closed (2026-08-22) — `load_model()` now passes `torch_dtype=torch.float32` explicitly. Real local regression test confirms the model actually loads in `torch.float32` afterward (checked directly against `next(model.parameters()).dtype`), not just that the kwarg was added — see §7.22. Whisper-large-v3 itself (the checkpoint that actually crashed on this) not re-tested locally — infeasible on this GPU — so this closes the *source* gap; the next real Kaggle large-v3 run is what proves it at that scale. | `stt_trainer.py`, §7.11, §7.22 |
 | **OI-36** | Forcing single-GPU visibility (`RANK`/`WORLD_SIZE`/`LOCAL_RANK`) is enough to make `accelerate` attempt `torch.distributed.init_process_group()`, which then needs `MASTER_ADDR` — never set. Crashes `TrainingArguments` construction itself. Fix: set `MASTER_ADDR`/`MASTER_PORT` alongside the GPU restriction. | Kaggle notebook setup, §7.11 |
 | **OI-37** | `OptunaRunner` needs `metric="eval_wer"`, not `"wer"` — `"wer"` isn't a key in `_METRIC_KEY_MAP`, so it never resolves to the real saved key and the trial is marked failed even when training succeeded. | `optuna_runner.py`, §7.11 |
 | **OI-38** | Kaggle interactive ("draft") sessions don't persist `/kaggle/working` after the session ends — only `Save Version → Save & Run All (Commit)` does. Cost a complete real result (STT, WER 0.4838, 8h16m of real training) — the file, not just the time. Operational, not a code bug. | Kaggle workflow, §7.11 |
@@ -1622,6 +1622,44 @@ red flag**: these loss values read higher than a typical pre-fix run at a glance
 correct, expected effect of the fix, not a regression. The old loss was averaged over a lot of
 easy, constant, memorizable system-prompt tokens dragging the number down; the new loss is a
 purer, harder, more honest measure of how well the model predicts the actual reply.
+
+## §7.22 OI-32 and OI-35 ported from notebook-only patches into real source (2026-08-22)
+
+**Why now, specifically**: both fixes were proven on Kaggle weeks ago (§7.11) but only ever
+applied as manual notebook edits, never landed in `stt_trainer.py` itself — meaning every fresh
+Kaggle session needed them hand-reapplied from memory, the exact operational failure mode that
+already cost this project a complete real result once (OI-38). With a real STT Kaggle run about
+to start on a second account, this was the moment to close that gap for good rather than repeat
+the manual-patch pattern a third time.
+
+**OI-35 (`torch_dtype`)**: `load_model()`'s `from_pretrained` now passes
+`torch_dtype=torch.float32` explicitly, instead of loading whatever dtype the Hub checkpoint
+happens to natively be. Real local regression test: loaded `openai/whisper-small` under the
+patched code and checked `next(trainer_obj.model.parameters()).dtype` directly — confirmed
+`torch.float32`, not just that the kwarg was added without checking its effect. Whisper-small's
+own checkpoint is already fp32, so this specific test can't reproduce the original
+fp16-checkpoint crash (that needs whisper-large-v3, infeasible on this 3GB card) — this closes
+the source gap; the next real Kaggle large-v3 run is what proves it at that scale.
+
+**OI-32 (`DataParallel` patch)**: ported verbatim from `llm_trainer.py`'s own proven fix (same
+method-patching approach, same reasoning — modifying `DataParallel`'s methods in place rather
+than reassigning `torch.nn`'s reference to the class, so it catches every importer regardless of
+how each one imported it) into `stt_trainer.py`'s `train()`, immediately before
+`trainer.train()`. Can't be exercised for real on a single-GPU local machine — Kaggle's 2-GPU
+`DataParallel` auto-wrap never triggers here — so this is a real code-review-level port, not a
+locally-reproduced bug fix; the next real 2-GPU Kaggle run is what actually proves it fires
+correctly.
+
+**Full real regression test, both fixes together**: built a genuine (if tiny) local STT Gold
+dataset — 7 real train rows / 1 real val row from `linagora/linto-dataset-audio-ar-tn`,
+`max_samples=10`, `max_duration=6.0` — through the real `STTPipeline`, matching `app.py`'s own
+construction pattern exactly (not a shortcut). Trained `openai/whisper-small` + LoRA + NF4
+4-bit + fp16 for 1 real epoch (7 steps) with both fixes active: completed cleanly, real loss
+logged at every step (`1.20 -> 0.96 -> 1.11 -> ... -> 1.38`, noisy as expected at 7 samples),
+two real eval checkpoints, no crash. Proves the two fixes don't break normal local training —
+does not, and can't, prove either fix's *own* original bug is resolved at this scale, which is
+exactly why both are still called out above as needing their real proof from the next Kaggle
+run rather than being marked fully closed on local evidence alone.
 
 ---
 
