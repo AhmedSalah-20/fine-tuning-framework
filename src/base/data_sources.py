@@ -26,6 +26,7 @@ import csv
 import json
 import glob
 from datasets import load_dataset
+from datasets import Audio as AudioFeature
 
 
 def load_by_source(source: str, path: str, train_split: str = "train",
@@ -175,6 +176,25 @@ def resolve_audio_column(dataset, audio_col: str, source: str, path_or_repo: str
     nothing to resolve against, returns the dataset unchanged.
     """
     if len(dataset) == 0:
+        return dataset
+
+    # FIXED (2026-08-22) — real Kaggle crash: peeking at dataset[0][audio_col]
+    # unconditionally triggers a full audio DECODE via whatever native backend
+    # `datasets` has active for Audio-typed columns — torchcodec in recent
+    # `datasets` versions, which needs an exact-matching FFmpeg/torch native
+    # build. On a fresh Kaggle environment this raised a real, hard
+    # RuntimeError ("Could not load libtorchcodec") before training ever got
+    # anywhere near the model — the same class of "datasets audio decoding
+    # backend fights the installed torch build" problem already solved for
+    # Chatterbox's own pipeline (cast_column(..., Audio(decode=False)) +
+    # librosa directly, §7.7 bug #8). If the column's own FEATURE TYPE is
+    # already `Audio` (true for any well-formed HF audio dataset, including
+    # linagora/linto-dataset-audio-ar-tn), it is by definition already
+    # resolved — real audio data, not a bare filename needing path
+    # resolution — so there's no need to decode a row just to confirm that.
+    # Checking the schema instead of a row's value avoids the decode
+    # entirely for the common case this function exists to skip past anyway.
+    if isinstance(dataset.features.get(audio_col), AudioFeature):
         return dataset
 
     sample_val = dataset[0][audio_col]
