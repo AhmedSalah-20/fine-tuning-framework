@@ -2196,3 +2196,36 @@ Dated index only — full mechanism for any entry lives in §7 or §0.3, not rep
     larger, deliberately-not-attempted change (same class of decision as the mlflow 3.x
     rejection — `trl==0.9.6`/`accelerate==0.32.1`/`peft==0.12.0`/Qwen2 support would all need
     re-verifying together, not attempted this session).
+- **2026-08-22 (continued) — a real, live regression from the fastapi/starlette bump above,
+  caught by the account owner within minutes of trying to log in.** `TemplateResponse`'s
+  calling convention changed in the new starlette (now maintained at `github.com/Kludex/
+  starlette`, version `1.6.0`) — the old two-positional-arg form
+  `TemplateResponse(name: str, context: dict)` this project's two call sites both used
+  (`login_page()`, `get_dashboard()` in `backend/app.py`) is gone with no compatibility shim;
+  the new signature is `TemplateResponse(request: Request, name: str, context: dict = None,
+  ...)`. Calling the old way silently shifted arguments one position — `request` (the actual
+  `Request` object) landed in the new `name` parameter, meaning `env.get_template()` received
+  a `dict` where it expected a template-name string, crashing deep inside Jinja's own
+  `LRUCache.__getitem__` with `TypeError: unhashable type: 'dict'` on every single page load
+  after login. **Root-cause gap in my own earlier verification**: the fastapi/python-multipart
+  upgrade was checked with `curl /dashboard` unauthenticated, which just hits the
+  login-redirect and never reaches `get_dashboard()`'s `TemplateResponse` call at all — the
+  broken code path was never actually exercised until a real login happened. Fixed by adding
+  `request` as the first positional argument at both call sites, verified for real this time:
+  a `TestClient` run that does an actual `POST /api/login` (with the new rotated password,
+  see below) followed by a real authenticated `GET /dashboard` returns `200` with real,
+  full-size rendered HTML, not a redirect. **Lesson for next time**: verifying a web-framework
+  version bump needs a real authenticated request through the exact broken code path, not just
+  an anonymous hit to the same URL — the two can silently exercise completely different code.
+- **2026-08-22 (continued) — the exposed plaintext password (`asas290920`, shared by both real
+  accounts, sitting in the repo's `Initial commit` on GitHub) rotated for real.** User chose
+  "rotate now, leave git history alone" over rewriting history — the destructive option (git
+  filter-repo/BFG + force-push) would need every existing clone to be discarded and re-cloned,
+  and doesn't even fully undo the exposure if GitHub or a third party already scraped the old
+  commit; rotating the actual credential neutralizes it immediately regardless of what's still
+  visible in old commits. Two new random 16-character passwords generated and hashed with the
+  same `werkzeug.security.generate_password_hash()` the app's own login path already uses,
+  written into `backend/users_db.json` (already untracked from git since the 2026-08-21
+  session, so this never touches git at all). Verified for real, not assumed:
+  `check_password_hash()` confirms both new passwords authenticate against their new hashes,
+  and confirms the old leaked value (`asas290920`) no longer works against either account.

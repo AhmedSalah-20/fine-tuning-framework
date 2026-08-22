@@ -439,7 +439,7 @@ async def root():
 
 @app.get("/login")
 async def login_page(request: Request):
-    return templates.TemplateResponse("login.html",{"request": request})
+    return templates.TemplateResponse(request, "login.html", {"request": request})
 
 
 @app.get("/dashboard")
@@ -453,7 +453,7 @@ async def get_dashboard(request: Request):
     
     current_user_name = request.cookies.get("user_name", "Utilisateur")
 
-    return templates.TemplateResponse("index.html",{"request": request, "user_role": current_user_role,"user_name": current_user_name})
+    return templates.TemplateResponse(request, "index.html", {"request": request, "user_role": current_user_role,"user_name": current_user_name})
 
 
 # 2. زيد الـ Route هذا باش نجيبو بيه المستعملين الكل

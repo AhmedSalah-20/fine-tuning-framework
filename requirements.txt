@@ -134,21 +134,21 @@ bitsandbytes==0.50.0
 # 'HfFolder' from 'huggingface_hub'` — HfFolder was removed in a newer
 # huggingface_hub release than 2.14.5's datasets expects. This is the SAME
 # "config says X, venv actually has Y" failure mode as the transformers
-# story above, just a different package pair. Fix applied: `pip install
-# --upgrade datasets`, confirmed working. Exact resolved version wasn't
-# captured at the time — run `pip show datasets` and replace the floor
-# below with the real number for a tight pin, same rigor as the block above.
-# 2.19.0 given as a reasoned floor (roughly when datasets moved off
-# HfFolder), not a confirmed exact match.
-datasets>=2.19.0
+# story above, just a different package pair.
+# ⚠️ TIGHTENED (2026-08-22, OI-15): was left as a `>=2.19.0` reasoned floor
+# for months, not the real confirmed version — the exact gap this file's own
+# "file behind venv" incidents keep warning about. `pip show datasets` on the
+# actual working venv: 2.19.2. Pinned exactly, same rigor as the block above.
+datasets==2.19.2
 
 # ⚠️ NEW (2026-08-07): huggingface_hub was never explicitly pinned here —
 # only ever installed transitively via datasets/transformers. Given it's
 # the actual package that broke the pin above, it's worth a real, explicit
-# floor rather than leaving it to whatever transitive resolution happens to
-# land on next time. Tighten to an exact version via `pip show
-# huggingface_hub` once confirmed, same as datasets above.
-huggingface_hub>=0.24.0
+# pin rather than leaving it to whatever transitive resolution happens to
+# land on next time.
+# ⚠️ TIGHTENED (2026-08-22, OI-15): same as datasets above — `pip show
+# huggingface_hub` on the actual working venv: 0.36.2. Pinned exactly.
+huggingface_hub==0.36.2
 
 # ⚠️ NEW (2026-08-19, OI-39): safetensors and speechbrain were both fixed
 # *in the running venv* during the 2026-08-17 SpeechT5 session but never
