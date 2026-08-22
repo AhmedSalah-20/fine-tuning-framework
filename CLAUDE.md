@@ -2115,4 +2115,33 @@ Dated index only — full mechanism for any entry lives in §7 or §0.3, not rep
   confirming `_build_chatterbox_instance()` preserved the architecture-check logic intact.
   The Chatterbox `POST /test` path itself is unverified against real hardware — needs a real
   Chatterbox adapter downloaded locally first (still blocked on the Kaggle Grid Search in
-  progress, §0.2), and a manual browser click-through for all three modalities is still owed.
+  progress, §0.2). **Update, later the same day — first real browser click-through, by the
+  account owner, as Administrateur:** the TTS/SpeechT5 panel confirmed fully working end to
+  end through the actual UI — run picker, the resolved-metadata line (`base_model_id`,
+  `adapter_path`, `architecture`), and a real playable audio result, all correct. Quietly
+  also re-confirms the Administrateur-superset role change is genuinely working, not just
+  unit-tested. Real, honest finding from that same test: the audio quality itself is poor —
+  expected, not a bug in this feature. `tts_train_20260820_162150_a75fb7` has only ever been
+  trained at local smoke-test scale (§7.14, a few dozen steps on ~40 rows), never at real
+  Kaggle scale. Improving it needs its own SpeechT5 Kaggle run — a completely separate,
+  not-yet-started thread from the Chatterbox grid search currently running (different
+  architecture, not something that run's results would improve). LLM/STT panels and the
+  Chatterbox path all still untested through the real browser UI.
+- **2026-08-22 (continued) — GitHub Dependabot: 8 critical CVEs, real triage, real fix.**
+  All 8 were in `mlflow==2.13.2` (`requirements.txt`), all in mlflow's *server* components
+  (unauthenticated FastAPI job endpoints, webhook SSRF, `--serve-artifacts` command
+  injection, AI Gateway secret exfiltration). Confirmed by reading `mlflow_callback.py`'s
+  own real usage that none of these are actually reachable — this project never runs
+  `mlflow server`/`mlflow ui`/`mlflow gateway`, only the local client API
+  (`log_params`/`log_metrics`/`start_run`, writing straight to `mlruns/`). Not urgent, but
+  fixed anyway rather than left as Dependabot noise. **A real, confirmed reason NOT to jump
+  to the latest release (3.15.1)**: mlflow 3.x deprecated the plain filesystem tracking
+  backend outright — the exact `mlruns/` convention this whole integration depends on — and
+  now raises `MlflowException` on it by default unless `MLFLOW_ALLOW_FILE_STORE=true` is set
+  or the backend is migrated to a database. Hit this directly trying the upgrade, not a
+  theoretical concern. Bumped to `2.22.5` instead — the latest release still on the 2.x
+  line — verified with a real functional test of `MLflowLoggingCallback` (full
+  start/log/eval/params/saved/end event sequence, then reading every logged param/metric/tag
+  back via `MlflowClient`): behaves identically to 2.13.2, zero code changes needed. Not
+  confirmed whether 2.22.5 specifically closes all 8 alerts (would need each alert's own
+  "fixed in" version, not accessible from here) — a real, honest gap, not glossed over.

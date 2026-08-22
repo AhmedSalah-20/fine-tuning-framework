@@ -16,9 +16,10 @@ Usage — add to TrainingRunner._run() alongside the existing callback:
 Or, for Optuna integration specifically, pass directly to the trainer:
     trainer.callbacks = [progress_callback, mlflow_cb]
 
-⚠️ mlflow is NOT in requirements.txt yet — add:
-    mlflow==2.13.2
-Then run: pip install mlflow==2.13.2
+mlflow==2.22.5 is in requirements.txt (bumped from 2.13.2 on 2026-08-22 —
+GitHub Dependabot flagged 8 critical CVEs against 2.13.2, all in mlflow's
+server components this project never runs; see requirements.txt's own
+comment for the full reasoning and why 3.x was tried and rejected).
 """
 
 from __future__ import annotations

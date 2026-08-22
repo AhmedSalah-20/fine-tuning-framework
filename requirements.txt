@@ -202,8 +202,25 @@ setuptools<82
 optuna==3.6.1
 #
 # mlflow_callback.py — real experiment tracking, proven via a live 10-trial
-# sweep (§7.9). 2.13.2 confirmed installed and working.
-mlflow==2.13.2
+# sweep (§7.9). Bumped 2.13.2 -> 2.22.5 (2026-08-22): GitHub Dependabot
+# flagged 8 CRITICAL CVEs against 2.13.2, all in mlflow's SERVER components
+# (unauthenticated FastAPI job endpoints, webhook SSRF, --serve-artifacts
+# command injection, AI Gateway secret exfiltration) — this project never
+# runs `mlflow server`/`mlflow ui`/`mlflow gateway`, only the local client
+# API (mlflow.log_params/log_metrics/start_run, writing straight to
+# mlruns/), so none of these are actually reachable here — confirmed by
+# reading mlflow_callback.py's own real usage, not assumed. Bumped anyway,
+# to a REAL tested version, not the latest: mlflow 3.x was tried first and
+# rejected — it deprecated the plain filesystem tracking backend outright
+# (the exact `mlruns/` convention this whole integration depends on) and
+# now RAISES on it by default unless MLFLOW_ALLOW_FILE_STORE=true is set or
+# the backend is migrated to a database — a real, confirmed breaking
+# change, not theoretical (hit it directly testing the upgrade). 2.22.5 is
+# the latest release still on the 2.x line — confirmed via a real
+# functional test of MLflowLoggingCallback (start/log/eval/params/saved/end,
+# then reading every logged param/metric/tag back via MlflowClient) that it
+# behaves identically to 2.13.2, zero code changes needed.
+mlflow==2.22.5
 #
 # deployment_service.py imports this DIRECTLY (`from ruamel.yaml import
 # YAML`) — chosen specifically over plain PyYAML because it preserves
