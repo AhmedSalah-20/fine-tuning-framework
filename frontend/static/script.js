@@ -726,6 +726,12 @@ function collectGridAxes() {
     if (rValues && rValues.length) axes['peft.lora_r'] = rValues;
     const lrValues = parseGridValues(document.getElementById('grid-values-learning_rate').value, true);
     if (lrValues && lrValues.length) axes['training.learning_rate'] = lrValues;
+    // OI-16: two more real axes -- expand_grid() (backend) already supported
+    // any number of axes; the UI was the only thing hardcoded to exactly 2.
+    const alphaValues = parseGridValues(document.getElementById('grid-values-lora_alpha').value, false);
+    if (alphaValues && alphaValues.length) axes['peft.lora_alpha'] = alphaValues;
+    const dropoutValues = parseGridValues(document.getElementById('grid-values-lora_dropout').value, true);
+    if (dropoutValues && dropoutValues.length) axes['peft.lora_dropout'] = dropoutValues;
     return axes;
 }
 

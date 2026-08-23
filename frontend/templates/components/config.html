@@ -137,6 +137,22 @@
                        style="width:100%; box-sizing:border-box; padding:8px; border:1px solid #cbd5e1; border-radius:4px; font-size:13px;"
                        oninput="updateGridSearchSummary()" disabled>
             </div>
+            <!-- OI-16: was hardcoded to exactly 2 axes even though expand_grid()
+                 (the backend that actually runs the sweep) already supports any
+                 number of axes — a real, confirmed frontend-only limitation, not
+                 a backend one. Two more real axes added, same pattern as above. -->
+            <div>
+                <label style="font-size:12px; font-weight:600; color:#64748b; display:block; margin-bottom:4px;">Alpha values</label>
+                <input type="text" id="grid-values-lora_alpha" placeholder="e.g. 16, 32 — blank uses Alpha above"
+                       style="width:100%; box-sizing:border-box; padding:8px; border:1px solid #cbd5e1; border-radius:4px; font-size:13px;"
+                       oninput="updateGridSearchSummary()" disabled>
+            </div>
+            <div>
+                <label style="font-size:12px; font-weight:600; color:#64748b; display:block; margin-bottom:4px;">Dropout values</label>
+                <input type="text" id="grid-values-lora_dropout" placeholder="e.g. 0.0, 0.05, 0.1 — blank uses value above"
+                       style="width:100%; box-sizing:border-box; padding:8px; border:1px solid #cbd5e1; border-radius:4px; font-size:13px;"
+                       oninput="updateGridSearchSummary()" disabled>
+            </div>
         </div>
 
         <p id="grid-search-summary" style="margin-top:10px; font-size:13px; color:#334155;"></p>
