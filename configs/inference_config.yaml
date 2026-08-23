@@ -47,7 +47,7 @@ tts:
   # from Kaggle's Output panel. This is Ahmed's own local path — anyone
   # else running this framework needs to point this at THEIR own copy.
   adapter_path: "C:\\Users\\ahmed\\Desktop\\ooredoo-ai-framework-main\\ooredoo-ai-framework\\\
-    outputs\\adapters\\tts\\tts_grid_t01_20260822_152344_751813"
+    outputs\\adapters\\tts\\tts_single_t00_20260823_143314_ab70bd"
   # A real local .wav clip for voice conditioning — Chatterbox clones
   # voice AND speaking style from this file, so the choice genuinely
   # matters (§7.8's real, tested finding, not a guess). CONFIRMED

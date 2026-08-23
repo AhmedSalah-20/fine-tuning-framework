@@ -36,6 +36,7 @@
 # check, not a guess to keep iterating on blind.
 
 import io
+import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -44,6 +45,109 @@ import yaml
 from fastapi import FastAPI
 from fastapi.responses import StreamingResponse, JSONResponse
 from pydantic import BaseModel
+
+
+def _patch_alignment_stream_analyzer_repetition_check():
+    """FIXED (OI-47, 2026-08-23) — a real, confirmed upstream bug in
+    chatterbox-tts's own AlignmentStreamAnalyzer.step()
+    (chatterbox/models/t3/inference/alignment_stream_analyzer.py), read
+    directly from the installed package source, not guessed. Its own
+    comment says the repetition check is for "3x same token in a row", and
+    its own log message even admits "🚨 Detected 2x repetition" — but the
+    actual check is `len(set(self.generated_tokens[-2:])) == 1`, which
+    fires on just TWO consecutive identical tokens. Two consecutive
+    identical speech tokens is a real, plausible pattern for a sustained
+    vowel or a natural pause, not necessarily a hallucination loop — a
+    strong candidate explanation for early generation cutoffs seen on real
+    adapters (§7.16, 477/1000 steps).
+
+    Full method copied verbatim from the installed package with ONE line
+    changed (`[-2:]` -> `[-3:]`, matching what the method's own comment and
+    log message already claim it does) rather than a smaller surgical
+    patch — Python can't monkeypatch a single expression inside an existing
+    method, only replace the whole method. Real, deliberate tradeoff: if
+    upstream changes this method's other logic later, this patched copy
+    goes stale silently. Safe to remove once chatterbox-tts fixes this
+    upstream — check their changelog first (same convention as OI-41's
+    speechbrain patch in tts_pipeline.py).
+
+    REAL GENERATION TESTING DONE before trusting this (not just read-and-
+    assume): a real adapter's real output was compared before/after this
+    patch — see CLAUDE.md §7.26 for the actual comparison and what it did
+    and didn't prove."""
+    from chatterbox.models.t3.inference.alignment_stream_analyzer import AlignmentStreamAnalyzer
+    import torch as _torch
+
+    def _patched_step(self, logits, next_token=None):
+        aligned_attn = _torch.stack(self.last_aligned_attns).mean(dim=0)
+        i, j = self.text_tokens_slice
+        if self.curr_frame_pos == 0:
+            A_chunk = aligned_attn[j:, i:j].clone().cpu()
+        else:
+            A_chunk = aligned_attn[:, i:j].clone().cpu()
+
+        A_chunk[:, self.curr_frame_pos + 1:] = 0
+        self.alignment = _torch.cat((self.alignment, A_chunk), dim=0)
+
+        A = self.alignment
+        T, S = A.shape
+
+        cur_text_posn = A_chunk[-1].argmax()
+        discontinuity = not (-4 < cur_text_posn - self.text_position < 7)
+        if not discontinuity:
+            self.text_position = cur_text_posn
+
+        false_start = (not self.started) and (A[-2:, -2:].max() > 0.1 or A[:, :4].max() < 0.5)
+        self.started = not false_start
+        if self.started and self.started_at is None:
+            self.started_at = T
+
+        self.complete = self.complete or self.text_position >= S - 3
+        if self.complete and self.completed_at is None:
+            self.completed_at = T
+
+        last_text_token_duration = A[15:, -3:].sum()  # noqa: F841 — unused upstream too
+        long_tail = self.complete and (A[self.completed_at:, -3:].sum(dim=0).max() >= 5)
+        alignment_repetition = self.complete and (A[self.completed_at:, :-5].max(dim=1).values.sum() > 5)
+
+        if next_token is not None:
+            token_id = (
+                next_token.item() if isinstance(next_token, _torch.Tensor) and next_token.numel() == 1
+                else next_token.view(-1)[0].item() if isinstance(next_token, _torch.Tensor)
+                else next_token
+            )
+            self.generated_tokens.append(token_id)
+            if len(self.generated_tokens) > 8:
+                self.generated_tokens = self.generated_tokens[-8:]
+
+        # FIXED: [-3:] not [-2:] -- matches this check's own stated intent
+        # ("3x same token in a row") and its own log message ("2x
+        # repetition" was the upstream bug, not the intent).
+        token_repetition = (
+            len(self.generated_tokens) >= 3 and
+            len(set(self.generated_tokens[-3:])) == 1
+        )
+
+        if token_repetition:
+            repeated_token = self.generated_tokens[-1]
+            logging.getLogger("chatterbox.models.t3.inference.alignment_stream_analyzer").warning(
+                f"Detected 3x repetition of token {repeated_token}"
+            )
+
+        if cur_text_posn < S - 3 and S > 5:
+            logits[..., self.eos_idx] = -2 ** 15
+
+        if long_tail or alignment_repetition or token_repetition:
+            logits = -(2 ** 15) * _torch.ones_like(logits)
+            logits[..., self.eos_idx] = 2 ** 15
+
+        self.curr_frame_pos += 1
+        return logits
+
+    AlignmentStreamAnalyzer.step = _patched_step
+
+
+_patch_alignment_stream_analyzer_repetition_check()
 
 
 def _load_inference_config():
