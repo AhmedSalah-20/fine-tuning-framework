@@ -245,7 +245,23 @@ class ChatterboxTrainer(BaseTrainer):
 
         self.model = self._chatterbox_model  # BaseTrainer convention
 
-    def train(self, train_dataset, eval_dataset):
+    def train(self, train_dataset, eval_dataset, checkpoint_dir=None):
+        """
+        checkpoint_dir (OI-27, 2026-08-23): optional — when given, saves a
+        REAL rolling checkpoint (overwritten in place at each save point, not
+        accumulated as checkpoint-N/ subfolders — this model's adapter is
+        small, but an unbounded pile of full checkpoints for a long Kaggle
+        run isn't worth the disk cost when the whole point is "don't lose
+        everything," not "keep every intermediate state"). Defaults to
+        None — a caller that doesn't pass it gets the exact previous
+        behavior (save only at the very end, via the caller's own
+        save_model() call after train() returns), so this is fully
+        backward-compatible. Real gap this closes: this hand-rolled loop
+        (unlike HF's Trainer, which checkpoints via save_steps
+        automatically) previously had NO save point until train() fully
+        returned — a crash at step 900 of 1000 on a multi-hour Kaggle run
+        lost the entire run, not just the last few minutes.
+        """
         callback = (getattr(self, "callbacks", None) or [None])[0]
         if callback is None:
             raise RuntimeError(
@@ -264,6 +280,10 @@ class ChatterboxTrainer(BaseTrainer):
         eval_steps = int(train_cfg.get("eval_steps", 50))
         logging_steps = int(train_cfg.get("logging_steps", 5))
         max_grad_norm = float(train_cfg.get("max_grad_norm", 0.5))
+        # OI-27: matches eval_steps by default (same save_steps==eval_steps
+        # convention this project already established for STT/LLM), not a
+        # separate, easy-to-desync knob.
+        save_steps = int(train_cfg.get("save_steps", eval_steps))
 
         if batch_size != 1:
             raise NotImplementedError(
@@ -370,6 +390,20 @@ class ChatterboxTrainer(BaseTrainer):
                     if eval_dataset is not None and global_step % eval_steps == 0:
                         eval_loss = self._run_eval(eval_dataset, batch_size)
                         self._push("eval", {**progress, "eval_loss": eval_loss, "raw": {}})
+
+                    if checkpoint_dir is not None and global_step % save_steps == 0:
+                        try:
+                            self.save_model(checkpoint_dir)
+                            self._push("saved", {**progress, "output_dir": str(checkpoint_dir), "checkpoint": True})
+                        except Exception as exc:  # noqa: BLE001 — a failed
+                            # periodic save must never kill an otherwise-
+                            # healthy training run, same reasoning
+                            # TrainingRunner._save_adapter()'s own final save
+                            # already uses.
+                            self._push("warning", {
+                                **progress,
+                                "message": f"periodic checkpoint save failed: {type(exc).__name__}: {exc}",
+                            })
 
         self._push("train_end", {
             "step": global_step, "max_steps": max_steps,

@@ -295,11 +295,16 @@ def run_one_trial(
     start = time.time()
     status = "completed"
     error_message = None
+    # OI-27: real path computed up front (not just at the end) so
+    # train()'s own periodic checkpointing lands at the SAME conventional
+    # location the final save_model() call below writes to — a crash
+    # mid-training still leaves a real, Benchmarking-discoverable adapter
+    # here, not nothing.
+    adapter_path = ADAPTER_ROOT / MODEL_TYPE / run_id
+    adapter_path.mkdir(parents=True, exist_ok=True)
     try:
         trainer.load_model()
-        trainer.train(train_dataset, eval_dataset)
-        adapter_path = ADAPTER_ROOT / MODEL_TYPE / run_id
-        adapter_path.mkdir(parents=True, exist_ok=True)
+        trainer.train(train_dataset, eval_dataset, checkpoint_dir=str(adapter_path))
         trainer.save_model(str(adapter_path))
     except Exception as exc:  # noqa: BLE001 - mirrors TrainingRunner's own
                                  # top-level catch-and-record-error pattern
