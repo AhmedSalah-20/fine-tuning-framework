@@ -277,9 +277,9 @@ class PipelineRequest(BaseModel):
 
 
 # NEW (Phase 2 — LoRA & Quantization): body for POST /api/training/start/{model_type}.
-# run_id ties back to a Gold dataset already persisted by a Data Pipeline run
+# run_id ties back to a Gold dataset already persisted by a Data & Model Setup run
 # (§4.1 persistence.py). overrides mirrors advanced_config's shape above
-# (model:/peft:/training: only — dataset: config stays the Data Pipeline tab's job).
+# (model:/peft:/training: only — dataset: config stays the Data & Model Setup tab's job).
 #
 # CHANGÉ (bug #9, §10): `run_id` on the wire STILL means "which dataset" —
 # unchanged, so the frontend (script.js launchTraining(), the #lora-run-id
@@ -1368,7 +1368,7 @@ async def start_training(model_type: str, request: TrainingStartRequest, mlops_e
         return JSONResponse(status_code=400, content={
             "status": "error",
             "message": f"Aucune donnée Gold trouvée pour run_id={dataset_run_id!r} "
-                       f"({dataset_gold_dir}/train introuvable). Lance le Data Pipeline "
+                       f"({dataset_gold_dir}/train introuvable). Lance Data & Model Setup "
                        f"pour ce type d'abord, ou choisis un autre run dans le menu déroulant.",
         })
 
@@ -1391,7 +1391,7 @@ async def start_training(model_type: str, request: TrainingStartRequest, mlops_e
                 "status": "error",
                 "message": f"Ce run Gold ({dataset_run_id!r}) n'a pas de gold_metadata.json "
                            f"— architecture inconnue, impossible de choisir le bon trainer en "
-                           f"sécurité. Relance le Data Pipeline pour ce dataset (ce fichier "
+                           f"sécurité. Relance Data & Model Setup pour ce dataset (ce fichier "
                            f"vient d'être ajouté — les runs plus anciens ne l'ont pas encore).",
             })
         try:
@@ -1539,7 +1539,7 @@ async def grid_search_start(model_type: str, request: GridSearchStartRequest, ml
         return JSONResponse(status_code=400, content={
             "status": "error",
             "message": f"Aucune donnée Gold trouvée pour run_id={dataset_run_id!r} "
-                       f"({dataset_gold_dir}/train introuvable). Lance le Data Pipeline "
+                       f"({dataset_gold_dir}/train introuvable). Lance Data & Model Setup "
                        f"pour ce type d'abord, ou choisis un autre run dans le menu déroulant.",
         })
 

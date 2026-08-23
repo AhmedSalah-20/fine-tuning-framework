@@ -33,7 +33,7 @@
          superset, sees everything MLOps Engineer sees, PLUS User Management below.
          MLOps Engineer's own access is unchanged: everything except User Management. -->
     {% if user_role == 'mlops' or user_role == 'admin' %}
-        <button class="menu-btn" onclick="switchTab('pipeline')"><i class="fas fa-database"></i> Data Pipeline</button>
+        <button class="menu-btn" onclick="switchTab('pipeline')"><i class="fas fa-database"></i> Data & Model Setup</button>
         <button class="menu-btn" onclick="switchTab('config')"><i class="fas fa-cog"></i> LoRA & Quantization</button>
         <button class="menu-btn" onclick="switchTab('training')"><i class="fas fa-rocket"></i> Active Training</button>
         <button class="menu-btn" onclick="switchTab('benchmarking')"><i class="fas fa-balance-scale"></i> Benchmarking</button>

@@ -435,7 +435,7 @@ function renderRunOptions(runs) {
     if (!runs || runs.length === 0) {
         const opt = document.createElement('option');
         opt.value = '';
-        opt.textContent = 'No Gold runs found — run the Data Pipeline first';
+        opt.textContent = 'No Gold runs found — run Data & Model Setup first';
         select.appendChild(opt);
         return;
     }
@@ -635,7 +635,7 @@ async function launchTraining(event) {
     const statusEl = document.getElementById('lora-status-text');
 
     if (!runId) {
-        alert("No Gold Run ID selected — run the Data Pipeline for this pipeline type first, then reopen this tab.");
+        alert("No Gold Run ID selected — run Data & Model Setup for this pipeline type first, then reopen this tab.");
         return;
     }
 
@@ -795,7 +795,7 @@ async function launchOptuna(event) {
     const statusEl = document.getElementById('lora-status-text');
 
     if (!runId) {
-        alert("No Gold Run ID selected — run the Data Pipeline first.");
+        alert("No Gold Run ID selected — run Data & Model Setup first.");
         return;
     }
 
@@ -934,7 +934,7 @@ async function launchGridSearch(event) {
     const statusEl = document.getElementById('lora-status-text');
 
     if (!runId) {
-        alert("No Gold Run ID selected — run the Data Pipeline for this pipeline type first, then reopen this tab.");
+        alert("No Gold Run ID selected — run Data & Model Setup for this pipeline type first, then reopen this tab.");
         return;
     }
 
@@ -1074,7 +1074,7 @@ async function stopGridSearch() {
 // ==========================================
 const pageTitles = {
     'overview': '<i class="fas fa-chart-pie"></i> Executive Overview',
-    'pipeline': '<i class="fas fa-database"></i> Data Pipeline & Formats',
+    'pipeline': '<i class="fas fa-database"></i> Data & Model Setup',
     'config': '<i class="fas fa-cog"></i> LoRA Config & Quantization',
     'training': '<i class="fas fa-rocket"></i> Active Training Monitor',
     'chatbot': '<i class="fas fa-comment-dots"></i> Voice Chatbot Playground',
@@ -1104,7 +1104,7 @@ function switchTab(tabId) {
 
     // NEW (Phase 2): hydrate the LoRA & Quantization form from the backend
     // every time it's opened — same trigger point renderAdvancedConfig() uses
-    // for the Data Pipeline tab's pipeline-type dropdown, just fired on tab-open
+    // for the Data & Model Setup tab's pipeline-type dropdown, just fired on tab-open
     // instead, since config.html has no dropdown wired at page-load time.
     if (tabId === 'config') {
         initLoraTab();
@@ -1144,7 +1144,7 @@ function switchTab(tabId) {
     // 5. Update page title
     const titles = {
         'overview': '<i class="fas fa-chart-pie"></i> Executive Overview',
-        'pipeline': '<i class="fas fa-database"></i> Data Pipeline',
+        'pipeline': '<i class="fas fa-database"></i> Data & Model Setup',
         'config': '<i class="fas fa-cog"></i> LoRA & Quantization',
         'training': '<i class="fas fa-rocket"></i> Active Training',
         'chatbot': '<i class="fas fa-comment-dots"></i> Voice Chatbot',
