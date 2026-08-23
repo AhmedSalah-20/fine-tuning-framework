@@ -55,16 +55,19 @@
 # hide in.
 #
 # --- What's still an assumption, not a confirmed fact ----------------------
-# ASSUMPTION 1 — max_speech_tokens / S3Tokenizer.forward()'s max_len
-# semantics. The only confirmed usage (inside prepare_conditionals) uses
-# max_len for a deliberately SHORT reference prompt — not for extracting a
-# full training target. Whether max_len truncates long clips or errors past
-# it isn't confirmed. _prepare_batch() below picks a generous default and
-# WARNS (via push("warning", ...)) if a clip's real length lands exactly at
-# the cap, since that's the signature of silent truncation. Watch for that
-# warning on the first real Kaggle run and raise the config value if it
-# fires often.
-# ASSUMPTION 2 — text_logits is computed by forward() but NOT included in
+# CONFIRMED (OI-26, 2026-08-23) — max_speech_tokens / S3Tokenizer.forward()'s
+# max_len semantics, previously unconfirmed. Read the real installed
+# chatterbox-tts source directly (inspect.getsource(S3Tokenizer.forward)):
+# its own docstring says "max_len max length to truncate the output
+# sequence to", and the actual implementation is a plain silent slice
+# (`mel = mel[..., :max_len * 4]`) — no error, no exception, just a quiet
+# truncation past the cap. This confirms _prepare_batch()'s existing
+# defensive warning below (fires when a clip's real length lands exactly at
+# the cap) is the correct, necessary mitigation for a real behavior, not
+# overcautious guessing against an unconfirmed one. No code change needed —
+# the original mitigation was already right.
+# ASSUMPTION 2 (still open — a design question, not a fact to look up) —
+# text_logits is computed by forward() but NOT included in
 # the loss below. Only speech_logits (what actually gets turned into audio)
 # is trained on. This is a deliberate, stated scope choice, not an oversight
 # — text_tokens are the INPUT here, and it's not confirmed that predicting
