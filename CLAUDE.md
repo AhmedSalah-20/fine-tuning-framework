@@ -1827,7 +1827,48 @@ was not applied retroactively to `llm_full_run_20260823`'s own `training_result.
 §9). The Kaggle log's own tail (right after `[960/960 ...]`, before "TRAINING COMPLETE") should
 contain HF's own `"Loading best model from ... (score: 1.219...)"` line — the one piece of
 direct, decisive evidence for whether the saved adapter really is the step-600 checkpoint. Not
-yet confirmed as of this writing.
+yet confirmed as of this writing via the log itself — but see the real conversational test
+below, which is strong indirect evidence in the same direction.
+
+**Local Inference Test attempt on this run crashed the whole backend process — a real,
+severe bug, found and fixed.** `run_llm_inference_test()` forces `device="cpu"` (deliberately,
+to never contend with the resident deployed engines' VRAM), and `llm_engine.py` loads CPU
+models in full fp32 — for a 7B model, ~30GB just for weights. This machine has 17GB total RAM
+(2.4GB free at the time, most of it held by `tts_service`'s own resident Chatterbox model).
+The load didn't raise a catchable Python exception — the OS killed the process outright (port
+stopped listening, PID gone, zero traceback anywhere), confirming a hard, unrecoverable crash
+of a shared server process from a single test request. **Fixed**: a new pre-flight check in
+`inference_test_service.py` (`_check_cpu_memory_budget()`) reads the base model's REAL on-disk
+size from its `model.safetensors.index.json` metadata (no weight download) and refuses loudly,
+with a real number, before any engine construction — wired into both the LLM and STT test
+routes (both share the same CPU/fp32 load path). Fails open (never blocks) when size can't be
+determined, matching OI-46's own "absent record = proceed" precedent — a false positive would
+break every test that doesn't hit this specific risk. Verified against the exact model that
+caused the crash: now refuses cleanly with a specific, accurate message instead of taking the
+server down.
+
+**Real conversational quality test — genuinely strong, and it directly answers a question this
+file has been carrying open since §7.16.** Since the model itself can't run locally at all (the
+crash above, not solvable by any local workaround), tested on Kaggle instead: the adapter
+uploaded as a private Kaggle Dataset via `kagglehub.dataset_upload()` (a real, working upload —
+9/9 files, confirmed downloadable back from this machine afterward), shared with the second
+Kaggle account actually running training sessions (`wissouazzouz`, added as a Viewer
+collaborator — confirmed via a direct page load from that account, not assumed from the
+Settings UI alone), then loaded (4-bit, base Qwen2.5-7B-Instruct + this LoRA adapter) and run
+through three real Darija prompts. Two on-topic product questions (a student data plan, and a
+direct lookup of the exact-case product code `TOURISTESIM2026`) both answered fluently in real
+Tunisian Darija, correctly grounded to the right operator and offer — a real, positive signal
+for the case-sensitive product-code risk §7.20/OI-6 raised, at least on the LLM's own input
+side. **The identity question (`شكون انت؟`) — the exact prompt that exposed §7.16's original
+failure (the local 0.5B smoke-scale model drifted into Chinese characters and self-identified
+as a generic Alibaba assistant) — now answers cleanly, entirely in Darija, no drift, no wrong
+self-identification**: `"أنا مساعد صناعي، كيفاش نعاونك اليوم؟"`. Real, honest flaw found in the
+same test, not hidden: the product-code answer contains an internal pricing inconsistency (says
+the offer is free, then quotes two different prices) — a genuine hallucination on a specific
+numeric detail, not a dialect or fluency problem. **This quality is itself indirect evidence
+for the open question above**: a meaningfully overfit checkpoint would more likely show
+repetition or incoherence than answers this clean and specific, though this doesn't replace the
+Kaggle log's own direct confirmation.
 
 ---
 
