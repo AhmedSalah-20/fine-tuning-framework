@@ -1684,14 +1684,19 @@ async def optuna_start(model_type: str, request: OptunaStartRequest, mlops_email
     if request.preset:
         cm.apply_preset(request.preset)
 
-    runner = OptunaRunner(
-        model_type=model_type,
-        dataset_run_id=request.run_id,
-        base_config=cm.merged(),
-        n_trials=request.n_trials,
-        metric=request.metric,
-        direction=request.direction,
-    )
+    try:
+        runner = OptunaRunner(
+            model_type=model_type,
+            dataset_run_id=request.run_id,
+            base_config=cm.merged(),
+            n_trials=request.n_trials,
+            metric=request.metric,
+            direction=request.direction,
+        )
+    except ValueError as exc:
+        # OI-37: e.g. an unrecognized metric name -- fail loud before a
+        # single trial is spent, not silently marked failed after the fact.
+        return JSONResponse(status_code=400, content={"status": "error", "message": str(exc)})
     set_active_sweep(model_type, runner)
 
     try:

@@ -92,6 +92,21 @@ class OptunaRunner:
         if n_trials > MAX_TRIALS:
             raise ValueError(f"n_trials={n_trials} exceeds MAX_TRIALS={MAX_TRIALS}.")
 
+        # FIXED (OI-37, 2026-08-23): a raw field name like "wer" used to be
+        # silently accepted here, then silently fail every single trial one
+        # by one (the whole sweep marked "failed" only after the fact) --
+        # _run_one_trial()'s own _METRIC_KEY_MAP.get(self.metric, self.metric)
+        # falls back to using an unrecognized value AS-IS, which never
+        # matches any real saved key. Fail loud here instead, before a
+        # single trial (and its real GPU time) is spent on a doomed sweep.
+        if metric is not None and metric not in self._METRIC_KEY_MAP:
+            raise ValueError(
+                f"Unknown metric {metric!r} — expected one of "
+                f"{list(self._METRIC_KEY_MAP.keys())}. A raw field name like "
+                f"'wer' isn't valid; use the eval_-prefixed name (e.g. "
+                f"'eval_wer'), which maps internally to the real saved key."
+            )
+
         self.model_type = model_type
         self.dataset_run_id = dataset_run_id
         self.base_config = deepcopy(base_config)
