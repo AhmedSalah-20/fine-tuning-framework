@@ -99,6 +99,11 @@ training:
   eval_steps: 200
   save_steps: 200
   logging_steps: 50
+
+  # JDID (2026-08-23, OI-11.3-adjacent): real Kaggle OOM fix, 7B model —
+  # keeps Trainer's eval-time logits from all staying resident on GPU at
+  # once. See llm_trainer.py's own comment for the full mechanism.
+  eval_accumulation_steps: 2
   
   save_total_limit: 3
   load_best_model_at_end: true

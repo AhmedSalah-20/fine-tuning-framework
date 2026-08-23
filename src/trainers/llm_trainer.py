@@ -166,6 +166,20 @@ class LLMTrainer(BaseTrainer):
             max_steps=int(train_cfg["max_steps"]) if train_cfg.get("max_steps") else -1,
             save_steps=int(train_cfg["save_steps"]),
             eval_steps=int(train_cfg.get("eval_steps", train_cfg["save_steps"])),
+            # FIXED (2026-08-23, real Kaggle bug, previously only patched at
+            # the notebook level — CLAUDE.md §7.11, never landed in source
+            # until now, same gap class as OI-32/OI-35 for stt_trainer.py):
+            # transformers.Trainer.evaluation_loop() keeps every batch's
+            # logits on GPU by default. For a large-vocabulary model
+            # (Qwen2.5-7B's ~152K tokens), each batch's logits tensor is
+            # large enough that they accumulate past the card's capacity —
+            # a real OOM 21 batches into eval on Kaggle, not during training
+            # itself. eval_accumulation_steps periodically moves logits to
+            # CPU instead of leaving them all resident on GPU for the whole
+            # eval pass. Small default (2) is deliberately conservative —
+            # more frequent CPU offload costs a little eval speed, not
+            # correctness, so err toward safety here.
+            eval_accumulation_steps=int(train_cfg.get("eval_accumulation_steps", 2)),
             logging_steps=int(train_cfg["logging_steps"]),
             optim="paged_adamw_32bit",
             # CHANGED: was hardcoded fp16=False, bf16=False regardless of what
