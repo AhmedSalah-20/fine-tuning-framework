@@ -66,13 +66,15 @@
 # the cap) is the correct, necessary mitigation for a real behavior, not
 # overcautious guessing against an unconfirmed one. No code change needed —
 # the original mitigation was already right.
-# ASSUMPTION 2 (still open — a design question, not a fact to look up) —
-# text_logits is computed by forward() but NOT included in
-# the loss below. Only speech_logits (what actually gets turned into audio)
-# is trained on. This is a deliberate, stated scope choice, not an oversight
-# — text_tokens are the INPUT here, and it's not confirmed that predicting
-# them back adds anything. Flag for a second pass if speech-only loss
-# undertrains something.
+# CONFIRMED (OI-26, 2026-08-23) — text_logits WAS a real gap, not a safe
+# scope choice. T3's own bundled loss() method (inspect.getsource(T3.loss))
+# computes real cross-entropy over BOTH text_logits and speech_logits — the
+# upstream authors' own design trains on both. Fixed in _t3_training_step()
+# below: both losses now computed and summed (equal weight), using this
+# project's own next-token-shift convention rather than T3.loss()'s own
+# unshifted alignment (see that method's own docstring/comment for why the
+# unshifted version looks like a separate real bug in the upstream package,
+# not something to copy).
 # ASSUMPTION 3 — S3GEN_SR/S3_SR values. Imported directly from
 # chatterbox.mtl_tts where possible (real values, not guessed); falls back
 # to 24000/16000 (matching earlier community-research findings, §5.8) ONLY
@@ -586,12 +588,37 @@ class ChatterboxTrainer(BaseTrainer):
 
     def _t3_training_step(self, batch: Dict[str, torch.Tensor]) -> torch.Tensor:
         """
-        Real forward pass + loss. Cross-entropy over speech_logits only —
-        see ASSUMPTION 2 in the file header for why text_logits isn't
-        included. Sliced to each row's real (unpadded) length before
-        computing loss — T3 zero-fills beyond that internally (confirmed
-        from its forward() source), so including the padded tail would mean
-        training against meaningless zeros.
+        Real forward pass + loss — CONFIRMED (OI-26, 2026-08-23), no longer
+        "ASSUMPTION 2": text_logits IS meant to be trained, not excluded.
+        Read T3's own bundled `loss()` method directly
+        (inspect.getsource(T3.loss)) — it computes real cross-entropy over
+        BOTH text_logits and speech_logits, returned as a tuple for the
+        caller to combine. This project's own hand-rolled loop previously
+        only replicated the speech half; that was a real, confirmed gap,
+        not a safe design choice.
+
+        Deliberately NOT copying T3.loss()'s own alignment convention
+        verbatim, though — its cross_entropy compares position i's logit
+        directly to token i (no next-token shift), but
+        prepare_input_embeds() (also read directly) feeds text_tokens/
+        speech_tokens as input with no offset, and this project's own real,
+        working generation code confirms standard next-token-autoregressive
+        behavior — meaning T3's own bundled loss() looks like a real bug in
+        the upstream package (same class of thing already found once before
+        in this exact library, OI-47's token_repetition check). Using the
+        SAME next-token-shift convention already proven correct for speech
+        across every real training run this project has done, applied the
+        same way to text, rather than trusting an unverified upstream
+        method that contradicts this project's own confirmed generation
+        behavior.
+
+        Both losses sliced to each row's real (unpadded) length — T3
+        zero-fills beyond that internally (confirmed from its forward()
+        source), so including the padded tail would mean training against
+        meaningless zeros. Combined with equal weighting — T3.loss() itself
+        returns them separately with no documented weighting preference, so
+        equal weight is the neutral, defensible default absent other
+        guidance.
         """
         out = self.t3(
             t3_cond=self._t3_cond,
@@ -609,9 +636,23 @@ class ChatterboxTrainer(BaseTrainer):
                 f"audio isn't empty/corrupted."
             )
         # next-token prediction: logit at position i predicts token at i+1
-        logits = out.speech_logits[0, : real_len - 1, :]
-        targets = batch["speech_tokens"][0, 1:real_len]
-        return F.cross_entropy(logits, targets)
+        speech_logits = out.speech_logits[0, : real_len - 1, :]
+        speech_targets = batch["speech_tokens"][0, 1:real_len]
+        loss_speech = F.cross_entropy(speech_logits, speech_targets)
+
+        text_len = int(batch["text_token_lens"][0].item())
+        if text_len >= 2:
+            text_logits = out.text_logits[0, : text_len - 1, :]
+            text_targets = batch["text_tokens"][0, 1:text_len]
+            loss_text = F.cross_entropy(text_logits, text_targets)
+        else:
+            # A real, if rare, edge case (e.g. a single-BOT/EOT-token row) —
+            # skip the text term rather than crash on a next-token loss
+            # that needs at least 2 tokens, matching the speech-side guard
+            # above's own reasoning.
+            loss_text = torch.zeros((), device=speech_logits.device, dtype=speech_logits.dtype)
+
+        return loss_speech + loss_text
 
     def _run_eval(self, eval_dataset, batch_size: int) -> float:
         self.t3.eval()
