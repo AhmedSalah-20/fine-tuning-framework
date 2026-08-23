@@ -1778,6 +1778,23 @@ epochs in the same run**: §7.10's own LLM history already shows combining "more
 bigger LoRA" at once cost the ability to tell which change caused a real overfitting point
 found afterward — same risk here, avoided on purpose.
 
+**Correction, same day, after a closer listening pass — the diacritics conclusion above was
+backwards.** The first listening comparison (a short phrase) read as "less mispronounced";
+listening more carefully across more real output flipped that: the diacritized (`tgt_text`)
+adapter sounds like **formal/MSA Arabic, not Tunisian Darija** — a real, specific, different
+failure mode than generic mispronunciation. Root cause, consistent with how the dataset was
+actually built (§11: TunArTTS is "manually diacritized"): the diacritics follow standard
+Arabic vowelization conventions, not Darija's own phonology, which genuinely diverges from
+formal Arabic pronunciation (vowel quality, elisions, consonant patterns). Training the model
+to hit those "correct" MSA vowels pulls its output toward sounding like MSA — a real
+illustration of a general trap, not unique to this project: a lower loss against a training
+target only helps if that target actually encodes the thing you want (Darija pronunciation),
+and here it encoded something adjacent but different (formal Arabic vowelization) instead.
+**Reverted**: `BASE_CONFIG["dataset"]["text_column"]` back to
+`tgt_text_without_diacritization`. The real, still-untested MLP-capacity lever above is
+unaffected by this reversal — it's an orthogonal change and remains the next real experiment
+to run, on the original (non-diacritized) text column.
+
 ---
 
 # §8 Security / correctness notes

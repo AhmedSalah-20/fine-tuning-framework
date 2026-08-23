@@ -73,13 +73,15 @@ if str(PROJECT_ROOT) not in sys.path:
 # lives in the OTHER venv).
 BASE_CONFIG: Dict[str, Any] = {
     "dataset": {
-        # Which Gold text column trains T3. CONFIRMED (2026-08-23) via a
-        # real listening test on a real 6-epoch adapter: "tgt_text" (WITH
-        # diacritics) produces noticeably less mispronunciation than
-        # "tgt_text_without_diacritization" — now the default. See
-        # chatterbox_trainer.py::_prepare_batch()'s own docstring for the
-        # tokenizer-vocab verification behind this.
-        "text_column": "tgt_text",
+        # Which Gold text column trains T3. REVERTED (2026-08-23) after a
+        # closer real listening test: "tgt_text" (WITH diacritics) does
+        # lower eval_loss, but sounds like formal/MSA Arabic, not Tunisian
+        # Darija — TunArTTS's diacritics follow standard Arabic
+        # vowelization, not actual Darija phonology, so training on them
+        # pulls pronunciation toward the wrong target entirely. Back to
+        # "tgt_text_without_diacritization" — see
+        # chatterbox_trainer.py::_prepare_batch()'s own docstring.
+        "text_column": "tgt_text_without_diacritization",
     },
     "peft": {
         "use_lora": True,
