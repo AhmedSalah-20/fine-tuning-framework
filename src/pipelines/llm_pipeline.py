@@ -104,7 +104,28 @@ class LLMPipeline(BasePipeline):
         kolla texte ykharej déjà corrigé mel mojibake.
         """
         fix_enc = self.dataset_config.get("fix_encoding", True)
-        _clean = (lambda t: fix_encoding(t)) if fix_enc else (lambda t: t)
+        # FIXED (OI-7): remove_extra_spaces/lowercase were real dead keys —
+        # present in llm_config.yaml, rendered by PIPELINE_SCHEMA, but never
+        # read anywhere. Wired up now, in the same order fix_encoding()
+        # already established (mojibake fixed first, since a regex or
+        # .lower() call can behave oddly on still-broken encoding).
+        # lowercase defaults to False deliberately, same as the yaml's own
+        # default — turning it on is a real, explicit user choice, not
+        # something this fix enables by default. (format_style is left
+        # alone: gold()'s format_chatml() only ever implements ChatML, so
+        # that key stays vestigial until a second real format exists to
+        # branch on — a bigger feature, not a quick wiring fix.)
+        remove_spaces = self.dataset_config.get("remove_extra_spaces", False)
+        do_lowercase = self.dataset_config.get("lowercase", False)
+
+        def _clean(t: str) -> str:
+            if fix_enc:
+                t = fix_encoding(t)
+            if remove_spaces:
+                t = re.sub(r"\s+", " ", t).strip()
+            if do_lowercase:
+                t = t.lower()
+            return t
 
         if self.format_type == "openai":
             conv = example.get(self.col_prompt, [])

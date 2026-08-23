@@ -94,18 +94,42 @@ class STTPipeline(BasePipeline):
         return {"train": train, "test": test}
 
     def split(self, dataset):
+        # FIXED (OI-21): same unclamped-val_size pattern already fixed for
+        # LLM/TTS (§6.1, OI-2) — never audited here specifically because
+        # STT's own smoke tests always used large enough slices to never hit
+        # it. Real risk was identical: val_size sent raw straight to
+        # train_test_split(test_size=...) with no check against the actual
+        # row count, e.g. max_samples=50 + val_size=200 -> ValueError.
         val_size = self.config["dataset"].get("val_size", 200)
         print(f"✂️ Splitting dataset - val_size={val_size}")
 
         if hasattr(dataset["train"], "train_test_split"):
-            result = dataset["train"].train_test_split(test_size=val_size, seed=42)
+            n_train = len(dataset["train"])
+            if n_train < 2:
+                raise ValueError(
+                    f"Cannot split a dataset with {n_train} row(s) — need at least 2 "
+                    f"(1 train + 1 val). Check max_samples and your Silver filters."
+                )
+            if isinstance(val_size, float) and 0.0 < val_size < 1.0:
+                n_val = max(1, int(n_train * val_size))
+            else:
+                n_val = int(val_size)
+            if n_val >= n_train:
+                n_val = max(1, int(n_train * 0.1))
+                print(
+                    f"⚠️ val_size={val_size} >= {n_train} rows available "
+                    f"(max_samples active?) — falling back to 10% ({n_val} row(s))"
+                )
+            result = dataset["train"].train_test_split(test_size=n_val, seed=42)
             return {
                 "train": result["train"],
                 "val": result["test"],
                 "test": dataset["test"]
             }
         else:
-            # Streaming mode
+            # Streaming mode — row count isn't known ahead of time, so the
+            # same clamp can't apply here; left as-is (pre-existing
+            # behavior, not part of this fix).
             val = dataset["train"].take(val_size)
             train = dataset["train"].skip(val_size)
             return {"train": train, "val": val, "test": dataset["test"]}
@@ -148,6 +172,22 @@ class STTPipeline(BasePipeline):
         # 2. تنظيف النص (نخليوها Batched باش تخدم فيسع)
         # JDID (Point 4): fix_encoding() qbal remove_punct/lowercase — el mojibake
         # lezem yet7all qbal ma na7iw ponctuation, wa9tha el regex ynajem ye5dem sa7i7.
+        # FIXED (OI-9): clean_regex was a real dead key — the UI showed an
+        # editable regex field, but this function always used a hardcoded
+        # pattern regardless of what was actually configured, actively
+        # misleading. Default below is the exact same hardcoded pattern that
+        # was already here, so behavior is unchanged unless someone actually
+        # customizes clean_regex — a bad user-supplied pattern fails loud
+        # here (§9) rather than crashing deep inside .map() with a cryptic
+        # traceback.
+        clean_regex = cfg.get("clean_regex") or r'[,\?\.\!\-\;\:\"\%“”،؟؛]'
+        try:
+            _punct_re = re.compile(clean_regex)
+        except re.error as e:
+            raise ValueError(
+                f"dataset.clean_regex={clean_regex!r} is not a valid regex: {e}"
+            ) from e
+
         def _clean_text_batch(batch):
             cleaned = []
             for text in batch[text_col]:
@@ -155,7 +195,7 @@ class STTPipeline(BasePipeline):
                 if fix_enc:
                     val = fix_encoding(val)
                 if remove_punct:
-                    val = re.sub(r'[,\?\.\!\-\;\:\"\%“”،؟؛]', '', val)
+                    val = _punct_re.sub('', val)
                 if lower_case:
                     val = val.lower()
                 cleaned.append(val.strip())

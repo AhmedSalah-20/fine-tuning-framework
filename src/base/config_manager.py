@@ -184,17 +184,22 @@ def resolve_tts_architecture_entry(entry: Any, architecture: str, default: Any =
 # overrides, since bitsandbytes 4-bit needs CUDA.
 # ---------------------------------------------------------------------------
 ENVIRONMENT_PROFILES: dict[str, dict[str, dict[str, Any]]] = {
+    # NOTE (OI-22, closed 2026-08-23): no profile below carries max_samples
+    # anymore — confirmed real dead computation, not just suspected. See
+    # apply_environment()'s own comment for the full mechanism. Set
+    # max_samples directly in the Data Pipeline tab; it has no effect from
+    # here regardless of which environment a training launch picks.
     "llm": {
         "local": {"model_id": "Qwen/Qwen2.5-0.5B-Instruct", "per_device_train_batch_size": 1,
-                   "gradient_accumulation_steps": 4, "max_samples": 200, "use_4bit": True},
+                   "gradient_accumulation_steps": 4, "use_4bit": True},
         "kaggle": {"model_id": "Qwen/Qwen2-7B-Instruct", "per_device_train_batch_size": 2,
-                   "gradient_accumulation_steps": 8, "max_samples": None, "use_4bit": True},
+                   "gradient_accumulation_steps": 8, "use_4bit": True},
     },
     "stt": {
         "local": {"model_id": "openai/whisper-small", "per_device_train_batch_size": 2,
-                  "gradient_accumulation_steps": 4, "max_samples": 200, "use_4bit": True},
+                  "gradient_accumulation_steps": 4, "use_4bit": True},
         "kaggle": {"model_id": "openai/whisper-large-v3", "per_device_train_batch_size": 4,
-                   "gradient_accumulation_steps": 8, "max_samples": None, "use_4bit": True},
+                   "gradient_accumulation_steps": 8, "use_4bit": True},
     },
     "tts": {
         # NESTED BY ARCHITECTURE (2026-08-15) — this whole profile was
@@ -224,23 +229,23 @@ ENVIRONMENT_PROFILES: dict[str, dict[str, dict[str, Any]]] = {
             # enough that local/kaggle mainly differ in how much of the
             # dataset gets pulled (max_samples), not in model choice.
             "local": {"model_id": "ResembleAI/chatterbox", "per_device_train_batch_size": 1,
-                      "gradient_accumulation_steps": 8, "max_samples": 200, "use_4bit": False},
+                      "gradient_accumulation_steps": 8, "use_4bit": False},
             "kaggle": {"model_id": "ResembleAI/chatterbox", "per_device_train_batch_size": 1,
-                       "gradient_accumulation_steps": 8, "max_samples": None, "use_4bit": False},
+                       "gradient_accumulation_steps": 8, "use_4bit": False},
         },
         "speecht5": {
             # NEW (2026-08-15) — "local" matches the small local smoke-test
             # config already exercised this session (not guessed).
-            # "kaggle" is a reasoned scale-up (bigger batch, no max_samples
-            # cap) — NOT yet run for real, same "not confirmed" status as
-            # everything else about SpeechT5 (OI-34). Unlike Chatterbox,
-            # SpeechT5 has no hard batch_size=1 requirement — real
-            # Seq2SeqTrainer, normal batching — so these numbers are a
-            # starting point to tune, not a constraint like Chatterbox's.
+            # "kaggle" is a reasoned scale-up (bigger batch) — NOT yet run
+            # for real, same "not confirmed" status as everything else about
+            # SpeechT5 (OI-34). Unlike Chatterbox, SpeechT5 has no hard
+            # batch_size=1 requirement — real Seq2SeqTrainer, normal
+            # batching — so these numbers are a starting point to tune, not
+            # a constraint like Chatterbox's.
             "local": {"model_id": "microsoft/speecht5_tts", "per_device_train_batch_size": 2,
-                      "gradient_accumulation_steps": 4, "max_samples": 20, "use_4bit": False},
+                      "gradient_accumulation_steps": 4, "use_4bit": False},
             "kaggle": {"model_id": "microsoft/speecht5_tts", "per_device_train_batch_size": 8,
-                       "gradient_accumulation_steps": 2, "max_samples": None, "use_4bit": False},
+                       "gradient_accumulation_steps": 2, "use_4bit": False},
         },
     },
 }
@@ -398,7 +403,15 @@ class ConfigManager:
         merged_peft = self.merged()["peft"]
         for key, value in preset.items():
             if key not in peft_over:
-                merged_peft[key] = value
+                # FIXED (OI-20): value can be a mutable object (e.g.
+                # target_modules, a list) living inside the module-level
+                # LORA_PRESETS dict. Assigning it directly shares that same
+                # list by reference into this request's merged config — any
+                # future in-place mutation downstream (an .append()/.remove()
+                # on merged_peft[key]) would silently corrupt LORA_PRESETS
+                # for every future request. Deep-copy so each request gets
+                # its own independent value.
+                merged_peft[key] = copy.deepcopy(value)
         return self
 
     def apply_environment(self, environment: str) -> "ConfigManager":
@@ -434,7 +447,6 @@ class ConfigManager:
         model_over = self.overrides.get("model", {}) or {}
         training_over = self.overrides.get("training", {}) or {}
         peft_over = self.overrides.get("peft", {}) or {}
-        dataset_over = self.overrides.get("dataset", {}) or {}
 
         if "model_id" not in model_over:
             merged["model"]["model_id"] = profile["model_id"]
@@ -442,8 +454,18 @@ class ConfigManager:
             merged["training"]["per_device_train_batch_size"] = profile["per_device_train_batch_size"]
         if "gradient_accumulation_steps" not in training_over:
             merged["training"]["gradient_accumulation_steps"] = profile["gradient_accumulation_steps"]
-        if "max_samples" not in dataset_over:
-            merged.setdefault("dataset", {})["max_samples"] = profile["max_samples"]
+        # REMOVED (OI-22, confirmed real, not just suspected): this used to
+        # write merged["dataset"]["max_samples"] here, but grepped every
+        # trainer (llm_trainer.py, stt_trainer.py, chatterbox_trainer.py,
+        # speecht5_trainer.py) and training_runner.py — zero of them ever
+        # read config["dataset"]["max_samples"]. Not an oversight: by the
+        # time a training LAUNCH runs, the Gold dataset it trains on is
+        # already built and fixed on disk (loaded via load_from_disk()) —
+        # row-count truncation only ever does something at Data Pipeline
+        # BUILD time, which this method has no reach into. Computing and
+        # storing a value nothing downstream consumes is itself misleading
+        # (§9, fail loud not fake) — removed rather than left silently
+        # inert. Set max_samples directly in the Data Pipeline tab instead.
         if "use_4bit" not in peft_over:
             merged["peft"]["use_4bit"] = profile["use_4bit"]
 

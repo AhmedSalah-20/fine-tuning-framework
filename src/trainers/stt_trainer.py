@@ -340,9 +340,19 @@ class STTTrainer(BaseTrainer):
             # event stream (TrainingProgressCallback/push()) for progress
             # reporting — no reporting integration is ever wanted here.
             report_to="none",
-            load_best_model_at_end=True,
-            metric_for_best_model="wer",
-            greater_is_better=False,
+            # FIXED (OI-10): these three were hardcoded Python literals,
+            # ignoring whatever TRAINING_SCHEMA's own UI fields sent —
+            # changing them from the LoRA & Quantization tab had zero real
+            # effect, same dead-key family as §6.1. Defaults below match
+            # exactly what was hardcoded before, so behavior is unchanged
+            # unless someone actually overrides them. Real, pre-existing
+            # constraint this doesn't change either way: HF's Trainer still
+            # requires save_steps == eval_steps whenever
+            # load_best_model_at_end is True, regardless of where the value
+            # came from.
+            load_best_model_at_end=bool(train_cfg.get("load_best_model_at_end", True)),
+            metric_for_best_model=train_cfg.get("metric_for_best_model", "wer"),
+            greater_is_better=bool(train_cfg.get("greater_is_better", False)),
             # FIXED (2026-08-11) — real gap found preparing the Kaggle scale-up
             # script: stt_config.yaml has had save_total_limit: 2 the whole
             # time, but this call never read it — every checkpoint was kept

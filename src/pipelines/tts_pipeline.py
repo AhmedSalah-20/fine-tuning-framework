@@ -325,14 +325,25 @@ class TTSPipeline(BasePipeline):
                 f"text-only normalization (no architecture-specific target)."
             )
 
+        # FIXED (OI-24): if the raw/source dataset carries its own
+        # "sample_rate" metadata column, dataset.map() below merges new keys
+        # into each row rather than replacing it — so that column would
+        # otherwise survive unchanged into Gold, still showing whatever rate
+        # the ORIGINAL recording had, not the rate audio was actually
+        # resampled to in silver() (target_sample_rate). Cosmetic (the audio
+        # itself is correctly resampled either way), but a real, confirmed
+        # stale label — explicitly overwrite it here so Gold's own metadata
+        # matches reality.
+        target_sr = self.dataset_config.get("target_sample_rate", 22050)
+
         def normalize(example):
             text = str(example[self.col_text]).strip()
             if architecture == "chatterbox":
                 # Exact name chatterbox_trainer.py's _prepare_batch() reads —
                 # not configurable, since it's the trainer's own fixed
                 # requirement, not a pipeline preference.
-                return {"tgt_text_without_diacritization": text}
-            return {"tts_normalized_text": text}
+                return {"tgt_text_without_diacritization": text, "sample_rate": target_sr}
+            return {"tts_normalized_text": text, "sample_rate": target_sr}
         return dataset.map(normalize)
 
     def _gold_speecht5(self, dataset):
