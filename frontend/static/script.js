@@ -1162,6 +1162,7 @@ function updatePlaceholder() {
     else if (source === 'csv') input.placeholder = "ex: data/train.csv";
     else if (source === 'parquet') input.placeholder = "ex: data/dataset.parquet";
     else if (source === 'audio_folder') input.placeholder = "ex: data/audio_wavs/";
+    else if (source === 'kaggle') input.placeholder = "ex: owner/dataset-slug (or owner/dataset-slug/subfolder)";
 }
 
 // ==========================================

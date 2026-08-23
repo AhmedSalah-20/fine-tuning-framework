@@ -77,10 +77,12 @@ def load_by_source(source: str, path: str, train_split: str = "train",
         # HuggingFace yaqra dossier kemel mtaa audio w ykharej metadata
         ds = load_dataset("audiofolder", data_dir=path)
         train, test = ds.get("train"), ds.get("test")
+    elif source == "kaggle":
+        train, test = _load_kaggle_source(path)
     else:
         raise ValueError(
             f"Source '{source}' n'est pas supportée. "
-            f"Valeurs possibles: huggingface, jsonl, csv, parquet, audio_folder."
+            f"Valeurs possibles: huggingface, jsonl, csv, parquet, audio_folder, kaggle."
         )
 
     if max_samples:
@@ -95,6 +97,121 @@ def load_by_source(source: str, path: str, train_split: str = "train",
         train, test = splits["train"], splits["test"]
 
     return {"train": train, "test": test}
+
+
+def _download_kaggle_dataset(path: str) -> str:
+    """Downloads a Kaggle Dataset (NOT a Kaggle competition) and returns the
+    real local directory it landed in.
+
+    `path` format: "owner/dataset-slug" or "owner/dataset-slug/sub/dir" — the
+    first two slash-separated segments are always the Kaggle dataset
+    identifier kagglehub needs; anything after that is a subpath WITHIN the
+    downloaded dataset (matches how this project's own Kaggle datasets are
+    laid out — e.g. a zip uploaded containing one real run_id folder lands
+    at <download_root>/<run_id>/, not at the download root itself).
+
+    Needs real Kaggle API credentials to work — same ~/.kaggle/kaggle.json
+    (or KAGGLE_USERNAME/KAGGLE_KEY env vars) the `kaggle` CLI itself uses,
+    completely separate from anything used inside an actual Kaggle notebook
+    session. kagglehub raises its own clear error if these aren't set up;
+    not re-wrapped here since its message already names the exact fix.
+    """
+    try:
+        import kagglehub
+    except ImportError as e:
+        raise ImportError(
+            "source='kaggle' needs the 'kagglehub' package — pip install kagglehub "
+            "in the main venv, then set up Kaggle API credentials "
+            "(~/.kaggle/kaggle.json from kaggle.com > Settings > API > Create New Token, "
+            "or KAGGLE_USERNAME/KAGGLE_KEY env vars)."
+        ) from e
+
+    parts = path.strip("/").split("/")
+    if len(parts) < 2:
+        raise ValueError(
+            f"Kaggle dataset path {path!r} must be at least 'owner/dataset-slug' "
+            f"(optionally followed by a subpath within the dataset, e.g. "
+            f"'owner/dataset-slug/some_subfolder')."
+        )
+    dataset_id = "/".join(parts[:2])
+    sub_path = parts[2:]
+
+    download_root = kagglehub.dataset_download(dataset_id)
+    real_path = os.path.join(download_root, *sub_path) if sub_path else download_root
+
+    if not os.path.exists(real_path):
+        raise FileNotFoundError(
+            f"Downloaded Kaggle dataset {dataset_id!r} to {download_root!r}, but "
+            f"the subpath {'/'.join(sub_path)!r} doesn't exist inside it. Real "
+            f"top-level contents: {os.listdir(download_root)}"
+        )
+    return real_path
+
+
+def _load_kaggle_source(path: str):
+    """Loads a Kaggle Dataset, handling two real, distinct shapes:
+
+    1. A pre-built HF Dataset saved via save_to_disk() — e.g. this project's
+       OWN Gold datasets, manually uploaded as a Kaggle Dataset to move them
+       between a local machine and a Kaggle training session (real,
+       already-proven workflow, CLAUDE.md's own Kaggle sessions this
+       session). Detected by dataset_info.json/state.json at the resolved
+       path, or a train/ subdirectory holding one.
+    2. A genuinely raw dataset (the more common case for a real public
+       Kaggle Dataset) — a folder of .csv/.jsonl/.json/.parquet files, or an
+       audio folder with a metadata.csv, same shape the csv/jsonl/parquet/
+       audio_folder sources already handle. Reuses that exact logic rather
+       than reimplementing it, once the real file is found.
+    """
+    from datasets import load_from_disk
+
+    local_path = _download_kaggle_dataset(path)
+
+    # Shape 1: a flat pre-built Arrow dataset at the resolved path itself.
+    if os.path.exists(os.path.join(local_path, "dataset_info.json")) or \
+       os.path.exists(os.path.join(local_path, "state.json")):
+        return load_from_disk(local_path), None
+
+    # Shape 1b: train/ (+ val/ or test/) pre-built Arrow subdirectories —
+    # matches save_to_disk() called separately on train/val splits, this
+    # project's own real Gold-dataset convention.
+    train_dir = os.path.join(local_path, "train")
+    if os.path.isdir(train_dir) and (
+        os.path.exists(os.path.join(train_dir, "dataset_info.json")) or
+        os.path.exists(os.path.join(train_dir, "state.json"))
+    ):
+        train = load_from_disk(train_dir)
+        test = None
+        for test_dirname in ("test", "val"):
+            candidate = os.path.join(local_path, test_dirname)
+            if os.path.isdir(candidate):
+                test = load_from_disk(candidate)
+                break
+        return train, test
+
+    # Shape 2: raw files — auto-detect by extension and reuse the existing,
+    # already-proven loaders for each format instead of duplicating them.
+    for ext, fmt in ((".jsonl", "json"), (".json", "json"), (".csv", "csv"), (".parquet", "parquet")):
+        matches = glob.glob(os.path.join(local_path, f"*{ext}")) or \
+                  glob.glob(os.path.join(local_path, "**", f"*{ext}"), recursive=True)
+        if matches:
+            ds = load_dataset(fmt, data_files=matches)
+            return ds.get("train"), ds.get("test")
+
+    if os.path.exists(os.path.join(local_path, "metadata.csv")) or \
+       os.path.exists(os.path.join(local_path, "metadata.jsonl")):
+        _validate_audio_folder_metadata(local_path)
+        ds = load_dataset("audiofolder", data_dir=local_path)
+        return ds.get("train"), ds.get("test")
+
+    raise ValueError(
+        f"Downloaded Kaggle dataset to {local_path!r}, but couldn't recognize its "
+        f"shape — no dataset_info.json/state.json (pre-built HF dataset), no "
+        f".csv/.jsonl/.json/.parquet file, and no metadata.csv/metadata.jsonl "
+        f"(audio folder). Real top-level contents: {os.listdir(local_path)}. If "
+        f"this is a real, valid dataset in a shape not listed above, point "
+        f"'Path' at a specific subpath within it instead (owner/slug/subpath)."
+    )
 
 
 def _limit_samples(dataset, max_samples: int, streaming: bool):

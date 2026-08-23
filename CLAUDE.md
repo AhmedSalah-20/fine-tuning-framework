@@ -320,9 +320,10 @@ ooredoo-ai-framework/
 │   │   ├── mlflow_callback.py # MLflowLoggingCallback — wraps self.push, does not
 │   │   │                      #   attach as a second transformers.TrainerCallback.
 │   │   ├── data_sources.py    # load_by_source() — huggingface | jsonl | csv | parquet |
-│   │   │                      #   audio_folder. Auto-creates a 10% test split when the
-│   │   │                      #   source has none. Also resolve_audio_column(),
-│   │   │                      #   _validate_audio_folder_metadata().
+│   │   │                      #   audio_folder | kaggle (§7.23). Auto-creates a 10% test
+│   │   │                      #   split when the source has none. Also
+│   │   │                      #   resolve_audio_column(), _validate_audio_folder_metadata(),
+│   │   │                      #   _download_kaggle_dataset()/_load_kaggle_source().
 │   │   └── text_utils.py      # fix_encoding() (ftfy), normalize_whitespace(),
 │   │                          #   find_empty_columns()/_is_empty_value(),
 │   │                          #   extend_tokenizer_for_arabic() (shared SpeechT5 vocab logic)
@@ -1689,6 +1690,55 @@ same fp32 model, same fp16-on-disk features — training AND both real eval chec
 `eval_wer: 0.0` computed, not skipped) completed cleanly this time. This is the version that
 actually shipped — the fp16-cast-without-the-collator-fix version was never committed.
 
+## §7.23 New Data Pipeline source: `kaggle` — direct, automatic download, no manual file handling (2026-08-23)
+
+**The ask, precisely**: a new "Kaggle" option in the Data Pipeline's Source dropdown that
+works exactly like the existing `huggingface` source — paste an identifier, click
+**Ingest & Process**, get a dataset — with zero manual download-then-place-file workflow.
+Explicitly not the manual zip/upload dance this project's own Kaggle *training* sessions use
+(§7.11 onward) — this is a *pull*, from inside the app, on demand.
+
+**Implementation**: `kagglehub==1.0.2` (new dependency, `requirements.txt`) does the real
+work — `kagglehub.dataset_download(dataset_id)` authenticates against the real Kaggle API and
+fetches straight from Kaggle's servers, the same relationship `datasets`' own
+`load_dataset()` already has with the HF Hub for the existing `huggingface` source.
+`src/base/data_sources.py` gained `_download_kaggle_dataset(path)` (splits `path` into the
+real 2-segment Kaggle dataset id `owner/slug` plus an optional subpath — this project's own
+Gold datasets, uploaded as private Kaggle Datasets to move them onto Kaggle for training,
+land one run_id folder deep, not at the download root) and `_load_kaggle_source(path)`
+(detects and handles two real, distinct shapes on disk: a pre-built `save_to_disk()` HF
+dataset — flat, or split into `train/`+`val/`/`test/` subdirectories — versus a genuinely raw
+dataset, which reuses the exact same `.csv`/`.jsonl`/`.json`/`.parquet`/audio-folder loaders
+the `csv`/`jsonl`/`parquet`/`audio_folder` sources already use, rather than duplicating them).
+Wired into `load_by_source()`'s existing `if/elif` chain as a fifth branch. Frontend:
+`pipeline.html` gained a `🏔️ Kaggle Dataset` option in `#dataset-source`; `script.js`'s
+`updatePlaceholder()` gained a matching placeholder (`owner/dataset-slug` or
+`owner/dataset-slug/subfolder`). No change needed to `runPipeline()` or the source-dropdown
+reader — both already pass `.value` straight through with no source whitelist to update.
+
+**Real, one-time prerequisite, not a per-dataset step**: Kaggle's API requires
+authentication even for public datasets — `kaggle.json` (an API token from
+kaggle.com → Settings → API → Create New Token) placed at `~/.kaggle/kaggle.json`. Set up
+once; every subsequent Kaggle-source pipeline run afterward is fully automatic, same as
+`huggingface`.
+
+**Proven with a real end-to-end test, not just syntax-checked**: real `kaggle.json`
+generated and installed, then a real call through the exact function the UI itself calls —
+`load_by_source("kaggle", "ahmedaminsaleh/dataset/tts_20260821_200545_b37e29")` — against the
+user's own real, private Kaggle Dataset (a 735MB upload of a genuine local Gold TTS dataset).
+Result: real authentication, a real 735MB download straight from Kaggle's servers (confirmed
+via a live progress bar in the command output, not a cached/mocked response), correctly
+resolved the `train/`+`val/` subdirectory shape, returned a real, correctly-shaped
+`datasets.Dataset` pair — **1043 train / 300 test rows**, `['id', 'audio', 'sample_rate',
+'speaker', 'duration', 'tgt_text_without_diacritization', 'tgt_text']` — matching the known
+real shape of that dataset exactly (§7.14's SpeechT5/Chatterbox Gold TTS shape). One real bug
+caught and fixed during this same verification pass, in the *test script*, not the shipped
+code: `load_by_source()` returns `{"train": ..., "test": ...}` (a dict, per its own type
+hint), not a bare tuple — an initial ad-hoc test unpacked it as `train, test = load_by_source(...)`,
+silently unpacking the dict's *keys* (`"train"`, `"test"` as literal strings) instead of the
+datasets themselves. Caught immediately via the resulting `AttributeError`, fixed in the test
+call, not in `data_sources.py` — the shipped function was correct throughout.
+
 ---
 
 # §8 Security / correctness notes
@@ -2503,3 +2553,11 @@ Dated index only — full mechanism for any entry lives in §7 or §0.3, not rep
     existing at all (§7.15, §7.7 bug #1). Bumping it needs real Pascal-GPU (GTX 1050, cc 6.1)
     compatibility testing before trusting it, not a blind version chase — deliberately not
     attempted this session, same class of decision as the other version-jump rejections above.
+- **2026-08-23 — new Data Pipeline source: `kaggle`.** A fifth `load_by_source()` branch,
+  requested specifically to work like `huggingface` — paste an identifier, no manual
+  download/placement. `kagglehub.dataset_download()` does the real fetch;
+  `_load_kaggle_source()` handles both a pre-built `save_to_disk()` HF dataset and a genuinely
+  raw one, reusing the existing csv/jsonl/parquet/audio_folder loaders for the latter rather
+  than duplicating them. Proven end to end with a real `kaggle.json` credential and a real
+  735MB download of the user's own private Kaggle Dataset, through the exact function the UI
+  calls: 1043 train / 300 test rows, correct real schema. §7.23.
