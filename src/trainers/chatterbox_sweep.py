@@ -73,11 +73,13 @@ if str(PROJECT_ROOT) not in sys.path:
 # lives in the OTHER venv).
 BASE_CONFIG: Dict[str, Any] = {
     "dataset": {
-        # Which Gold text column trains T3. Default matches the original,
-        # proven behavior. "tgt_text" (WITH diacritics) is a real, untested-
-        # until-now candidate for better pronunciation — see
-        # chatterbox_trainer.py::_prepare_batch()'s own docstring.
-        "text_column": "tgt_text_without_diacritization",
+        # Which Gold text column trains T3. CONFIRMED (2026-08-23) via a
+        # real listening test on a real 6-epoch adapter: "tgt_text" (WITH
+        # diacritics) produces noticeably less mispronunciation than
+        # "tgt_text_without_diacritization" — now the default. See
+        # chatterbox_trainer.py::_prepare_batch()'s own docstring for the
+        # tokenizer-vocab verification behind this.
+        "text_column": "tgt_text",
     },
     "peft": {
         "use_lora": True,

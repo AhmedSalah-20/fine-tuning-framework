@@ -1739,6 +1739,45 @@ silently unpacking the dict's *keys* (`"train"`, `"test"` as literal strings) in
 datasets themselves. Caught immediately via the resulting `AttributeError`, fixed in the test
 call, not in `data_sources.py` — the shipped function was correct throughout.
 
+## §7.24 Chatterbox mispronunciation: diacritics confirmed real by ear, MLP capacity identified as next lever (2026-08-23)
+
+**Diacritics — proposed in §7.23's own §11 note, now actually tested.** `chatterbox_trainer.py`'s
+`_prepare_batch()` made the training text column configurable (`dataset.text_column`, default
+unchanged) rather than blind-swapping the hardcoded `tgt_text_without_diacritization` — verified
+first, before spending Kaggle time, that Chatterbox's own `MTLTokenizer` vocab genuinely
+contains distinct tokens for Arabic diacritics (fatha/kasra/sukun all present, zero `[UNK]`
+either way on a real tokenization test) — not silently discarded information. Two real,
+matched 6-epoch/780-step Kaggle runs on the identical dataset/hyperparameters (`r=8, lr=1e-5`),
+differing only in text column: `tts_single_t00_20260823_104848_a29720` (no diacritics,
+`eval_loss=3.7213`) vs. `tts_single_t00_20260823_122634_e6cf8c` (with diacritics,
+`eval_loss=3.6302`). **The real confirmation is a live listening test, not the loss number**
+(the two loss values aren't strictly comparable — diacritized text is a longer, harder
+tokenization target) — the diacritized adapter was judged to have noticeably less
+mispronunciation. `tgt_text` is now `BASE_CONFIG`'s default in `chatterbox_sweep.py`.
+
+**A real, useful side-finding while investigating**: the diacritics run's own
+`metrics_history.jsonl` (all 39 real eval checkpoints inspected directly) shows a smooth,
+monotonic, still-descending curve at step 780/780 — `eval_loss` was still dropping
+measurably every 20 steps at the cutoff (3.6344→3.6302 at the very last logged step), no
+plateau, no overfitting uptick. This means the earlier "diminishing returns" read (comparing
+1-epoch/3-epoch/6-epoch runs from §7.7/current work) was really just the natural shape of a
+single decelerating-but-not-flat curve, not evidence more training stopped helping. More
+epochs remains a real, legitimate lever — just not the one tested next (see below).
+
+**Next lever identified, not yet tested — real, not guessed:** direct inspection of the
+installed `chatterbox-tts` package's real `T3` module (`named_modules()`, same
+confirmed-via-source discipline as every other Chatterbox finding in this file) shows real,
+unused Llama-style feed-forward layers — `gate_proj`, `up_proj`, `down_proj` — sitting
+alongside the attention layers (`q_proj`, `k_proj`, `v_proj`, `o_proj`) LoRA already targets.
+`chatterbox_sweep.py`'s `BASE_CONFIG["peft"]["target_modules"]` has only ever targeted
+attention. This directly mirrors the exact lever that already worked for STT (§7.11:
+`target_modules` expanded from Whisper-small's implicit attention-only default to
+`q_proj,k_proj,v_proj,out_proj,fc1,fc2` when scaling to whisper-large-v3) — never yet tried
+for Chatterbox. **Deliberately queued as the next single-variable test, not bundled with more
+epochs in the same run**: §7.10's own LLM history already shows combining "more epochs +
+bigger LoRA" at once cost the ability to tell which change caused a real overfitting point
+found afterward — same risk here, avoided on purpose.
+
 ---
 
 # §8 Security / correctness notes
