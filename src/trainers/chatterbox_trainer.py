@@ -496,12 +496,22 @@ class ChatterboxTrainer(BaseTrainer):
     def _prepare_batch(self, rows: Dict[str, List[Any]]) -> Dict[str, torch.Tensor]:
         """
         batch_size=1 ONLY — see train()'s guard above. Turns one Gold row
-        (`tgt_text_without_diacritization` + `audio`) into the tensors
-        T3.forward() needs, using the real, confirmed methods:
-        model.tokenizer.text_to_tokens() for text, model.s3gen.tokenizer.
-        forward() for speech tokens.
+        (text column + `audio`) into the tensors T3.forward() needs, using
+        the real, confirmed methods: model.tokenizer.text_to_tokens() for
+        text, model.s3gen.tokenizer.forward() for speech tokens.
+
+        Text column configurable via `dataset.text_column` (default
+        "tgt_text_without_diacritization", unchanged behavior). CLAUDE.md §11
+        flagged `tgt_text` (WITH diacritics) as an untested, real candidate
+        for better pronunciation — confirmed viable before wiring this in:
+        Chatterbox's own MTLTokenizer vocab genuinely contains distinct
+        tokens for Arabic diacritics (fatha/kasra/sukun all present, zero
+        UNK either way), so this isn't silently discarded information.
         """
-        text = rows["tgt_text_without_diacritization"][0]
+        text_column = self.config.get("dataset", {}).get(
+            "text_column", "tgt_text_without_diacritization"
+        )
+        text = rows[text_column][0]
         audio_feature = rows["audio"][0]
 
         text_tokens = (

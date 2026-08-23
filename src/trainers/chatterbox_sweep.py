@@ -72,6 +72,13 @@ if str(PROJECT_ROOT) not in sys.path:
 # zero dependency on the main project's config-loading machinery (which
 # lives in the OTHER venv).
 BASE_CONFIG: Dict[str, Any] = {
+    "dataset": {
+        # Which Gold text column trains T3. Default matches the original,
+        # proven behavior. "tgt_text" (WITH diacritics) is a real, untested-
+        # until-now candidate for better pronunciation — see
+        # chatterbox_trainer.py::_prepare_batch()'s own docstring.
+        "text_column": "tgt_text_without_diacritization",
+    },
     "peft": {
         "use_lora": True,
         "use_4bit": False,  # unverified for T3 - leave off (file's own header)
