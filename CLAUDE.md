@@ -2729,3 +2729,62 @@ Dated index only — full mechanism for any entry lives in §7 or §0.3, not rep
   than duplicating them. Proven end to end with a real `kaggle.json` credential and a real
   735MB download of the user's own private Kaggle Dataset, through the exact function the UI
   calls: 1043 train / 300 test rows, correct real schema. §7.23.
+- **2026-08-23 (continued) — real Chatterbox iteration: diacritics tried and reverted, MLP
+  capacity and a higher LR both real wins.** `dataset.text_column` made configurable
+  (default unchanged); a real listening test first read `tgt_text` (diacritized) as less
+  mispronounced, then a closer pass reversed that — it sounds like formal Arabic, not
+  Darija, since TunArTTS's diacritics follow standard vowelization, not actual dialect
+  phonology. Reverted to the non-diacritized default. Separately, real, validated wins:
+  expanding LoRA to T3's MLP layers (`gate/up/down_proj`, previously untouched) and a higher
+  learning rate each measurably improved `eval_loss` in isolated, single-variable tests
+  (baseline 3.7213 → +MLP 3.5791 → +higher LR 3.4796). §7.24.
+- **2026-08-23 (continued) — a real full LLM Kaggle run (Qwen2.5-7B), a stale-metric bug, and
+  a backend-crashing memory bug, both found and fixed.** 960-step/3-epoch run reached its real
+  overfitting point past step 600 (a second, independent confirmation of the same pattern
+  §7.10 found once before) — and separately, `training_runner.py` was found reporting the
+  wrong (worse, stale) `final_eval` value whenever `eval_steps` doesn't evenly divide
+  `max_steps`, fixed by preferring HF's own authoritative `state.best_metric`. A first local
+  Inference Test attempt on this model OOM-killed the whole backend outright (CPU/fp32 load of
+  a 7B model, ~30GB needed); fixed with a real pre-flight memory-budget check. The model was
+  then genuinely conversation-tested on Kaggle instead (adapter uploaded as a private Kaggle
+  Dataset, shared with the training account) — confirmed the real identity-drift failure from
+  §7.16 is fixed at this scale, with one real hallucination flaw found and reported honestly.
+  §7.25.
+- **2026-08-23 (continued) — closed OI-26, OI-27, OI-45, OI-47, and added a real pytest
+  suite.** Chatterbox was found to only train on `speech_logits`, never `text_logits`, despite
+  T3's own bundled `loss()` method computing both — fixed and verified with a real
+  forward/backward test. Added real periodic checkpointing to the hand-rolled Chatterbox loop
+  (previously only saved once, at the end). Added `scripts/backup_outputs.py`, a real,
+  tested, on-demand backup for `outputs/` reusing the same Kaggle Dataset upload path already
+  proven this session. Patched a real, confirmed upstream repetition-detection bug in
+  `chatterbox-tts` itself, verified safe (not just applied blind) via a real before/after
+  generation comparison. `tests/`, a real 49-test `pytest` suite, closes Phase 6's last
+  self-inflicted gap — every prior verification in this project was a one-off script, run
+  once and discarded. OI-29 (multi-GPU validation) confirmed genuinely not closeable from
+  here — `nvidia-smi` shows one GPU locally, and every Kaggle session this project uses is
+  also deliberately restricted to one GPU. §7.26.
+- **2026-08-23 (continued) — closed the rest of the user-requested batch: OI-16, OI-18, OI-36,
+  OI-37, plus register cleanup.** OI-16: the Grid Search 2-axis limit was frontend-only (the
+  backend already handled any number); added two more real axes and a real test for the
+  `MAX_CELLS=60` boundary. OI-18: a real integration test through `LLMPipeline.silver()`
+  itself proves `drop_empty_columns` actually works, not just its underlying helper function.
+  OI-36: the `MASTER_ADDR`/`MASTER_PORT` Kaggle fix, previously only ever re-typed from memory
+  each session, now lives in a real, tested script (`scripts/kaggle_single_gpu_env.py`).
+  OI-37: `OptunaRunner` now validates its `metric` argument immediately and fails loud, instead
+  of silently failing every trial one by one after real GPU time was spent. OI-7/9/10/15/21/
+  22/24/39 turned out to already be fixed earlier in this same session — their register rows
+  were simply never updated (the same staleness pattern as OI-20); corrected. OI-17's orphaned
+  files no longer exist in the tree at all. OI-12 reported honestly alongside OI-29 as not
+  closeable without real multi-GPU hardware. New tests: `test_pipelines.py`,
+  `test_grid_search_runner.py`, `test_optuna_runner.py`, `test_kaggle_single_gpu_env.py` (70
+  total, all passing).
+- **2026-08-23 (continued) — renamed the Data Pipeline tab to "Data & Model Setup," per the
+  internship supervisor's explicit request.** The tab's real content (Model Configuration —
+  Model ID, Language/Task, Architecture, Max Label Length — alongside the actual data
+  pipeline) didn't match a name describing only half of it. Updated everywhere user-visible:
+  sidebar button, both page-title mappings in `script.js` (the active one and a dead,
+  unused duplicate, updated anyway for consistency), dropdown/alert messages, the French
+  backend error messages that name the tab directly, and both `README.md`/`PRACTICAL_GUIDE.md`.
+  §7's own historical entries (evidence of what was true *at the time*) deliberately left
+  unchanged — rewriting them would violate this file's own convention against altering
+  history; only this dated index gets the update.

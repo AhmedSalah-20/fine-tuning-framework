@@ -12,7 +12,7 @@ and **MLOps Engineer** (everything below except user management).
 
 ## What this actually does
 
-- **Data Pipeline** — turns a raw dataset (Hugging Face, local CSV/JSONL/Parquet, or a local
+- **Data & Model Setup** — turns a raw dataset (Hugging Face, local CSV/JSONL/Parquet, or a local
   audio folder) into a clean, versioned Gold dataset for one of three modalities: STT, LLM, or
   TTS. TTS supports two different model architectures, selected per pipeline run.
 - **LoRA & Quantization** — configure and launch a fine-tuning run against a Gold dataset:
@@ -179,7 +179,7 @@ ooredoo-ai-framework/
 
 ## Current status
 
-Every core workflow — Data Pipeline, LoRA & Quantization, Grid Search, Optuna, Benchmarking,
+Every core workflow — Data & Model Setup, LoRA & Quantization, Grid Search, Optuna, Benchmarking,
 Voice Chatbot, Executive Overview — is built and confirmed working locally for all three
 modalities, with real results, not just working code paths. Full detail, including every real
 bug found and fixed along the way, lives in **`CLAUDE.md`** — a genuinely complete engineering

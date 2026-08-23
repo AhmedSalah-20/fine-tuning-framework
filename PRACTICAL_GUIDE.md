@@ -12,14 +12,14 @@ Assumes the app is already installed and running — see the main `README.md` if
 Two roles, chosen at login:
 
 - **Administrateur** — everything: user management, plus every MLOps Engineer capability below.
-- **MLOps Engineer** — everything below except user management: Data Pipeline, LoRA &
+- **MLOps Engineer** — everything below except user management: Data & Model Setup, LoRA &
   Quantization, Active Training, Inference Test, Benchmarking, Voice Chatbot, Executive
   Overview. This guide covers those tabs — an Administrateur account sees the identical
   workflow for all of them, plus its own separate User Management panel.
 
 ---
 
-## 1. Build a Gold dataset — Data Pipeline tab
+## 1. Build a Gold dataset — Data & Model Setup tab
 
 Every training run needs a Gold dataset first. This tab turns a raw source into one.
 
