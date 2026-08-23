@@ -1131,6 +1131,11 @@ async def inference_test_llm(run_id: str, request: ChatRequest, user_email_auth:
         }
     except itest.GpuBusyError as e:
         return JSONResponse(status_code=409, content={"status": "error", "message": str(e), **e.payload})
+    except itest.InsufficientMemoryError as e:
+        # 2026-08-23: a real 7B run's CPU/fp32 load OOM-killed the whole
+        # process before this check existed (CLAUDE.md §7.25) — 400, not 500,
+        # since this is a real refusal with a clear reason, not a crash.
+        return JSONResponse(status_code=400, content={"status": "error", "message": str(e)})
     except itest.RunNotEligibleError as e:
         return JSONResponse(status_code=400, content={"status": "error", "message": str(e)})
     except Exception as e:  # noqa: BLE001
@@ -1163,6 +1168,8 @@ async def inference_test_stt(run_id: str, file: UploadFile = File(...), user_ema
         }
     except itest.GpuBusyError as e:
         return JSONResponse(status_code=409, content={"status": "error", "message": str(e), **e.payload})
+    except itest.InsufficientMemoryError as e:
+        return JSONResponse(status_code=400, content={"status": "error", "message": str(e)})
     except itest.RunNotEligibleError as e:
         return JSONResponse(status_code=400, content={"status": "error", "message": str(e)})
     except Exception as e:  # noqa: BLE001

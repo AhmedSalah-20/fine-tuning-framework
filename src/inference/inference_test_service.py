@@ -45,6 +45,59 @@ class GpuBusyError(InferenceTestError):
         self.payload = payload
 
 
+class InsufficientMemoryError(InferenceTestError):
+    """REAL bug found 2026-08-23: a genuine 7B run's CPU-forced, fp32 load
+    (~28GB for weights alone) killed the whole backend process outright — not
+    a catchable Python exception, a hard OS-level kill (confirmed: the port
+    stopped listening, the PID was gone, no traceback anywhere). Refusing
+    loudly BEFORE attempting the load, with a real size number instead of a
+    guess, protects the shared server process for every other user/tab, not
+    just this one request."""
+
+
+def _check_cpu_memory_budget(model_id: Optional[str]) -> None:
+    """Fetches the base model's REAL on-disk weight size from its
+    model.safetensors.index.json (a small metadata file, no weight download)
+    and refuses if fp32-on-CPU wouldn't plausibly fit — matching this
+    project's own OI-46 precedent ("absent record = proceed", not "absent
+    record = block"): if the size can't be determined (single-file model, no
+    index, network error, no model_id at all), this does NOT block — a real
+    but unconfirmed risk is not the same as a confirmed one, and false
+    positives would break every test that doesn't hit this specific issue."""
+    if not model_id:
+        return
+    try:
+        import psutil
+        from huggingface_hub import hf_hub_download
+        index_path = hf_hub_download(model_id, "model.safetensors.index.json")
+        with open(index_path, encoding="utf-8") as f:
+            index = json.load(f)
+        # total_size is the sum of the checkpoint's OWN on-disk dtype (often
+        # fp16/bf16) — this project's CPU path loads fp32 explicitly
+        # (llm_engine.py), so double it for a real, not-hypothetical bound.
+        native_bytes = index.get("metadata", {}).get("total_size")
+        if not native_bytes:
+            return
+        fp32_bytes = native_bytes * 2
+        available = psutil.virtual_memory().available
+        # 1.5x safety margin: activations, the LoRA adapter, tokenizer,
+        # generation buffers, and the rest of this already-running process
+        # all need headroom beyond the base weights alone.
+        if fp32_bytes * 1.5 > available:
+            raise InsufficientMemoryError(
+                f"Le modèle de base {model_id!r} nécessite environ "
+                f"{fp32_bytes / 1e9:.1f} GB en fp32 (CPU) — seulement "
+                f"{available / 1e9:.1f} GB disponibles sur cette machine. "
+                f"Un test local risquerait de faire planter le serveur entier "
+                f"(déjà arrivé une fois — voir CLAUDE.md §7.25). Ce modèle "
+                f"est fait pour tourner sur Kaggle/un serveur GPU, pas ce poste."
+            )
+    except InsufficientMemoryError:
+        raise
+    except Exception:  # noqa: BLE001 — an inconclusive check must never block a real test
+        return
+
+
 def check_gpu_available(model_type: str) -> None:
     """Refuses to launch a test while real training is using this GPU for this
     modality — same reasoning start_training()'s own 409 guard already applies
@@ -142,6 +195,7 @@ def run_llm_inference_test(
 ) -> Dict[str, Any]:
     check_gpu_available("llm")
     resolved = resolve_test_run("llm", run_id)
+    _check_cpu_memory_budget(resolved["base_model_id"])
 
     from src.inference.llm_engine import LLMEngine
     # device="cpu" forced, NOT "auto" — the resident, deployed llm_engine
@@ -173,6 +227,7 @@ def run_llm_inference_test(
 def run_stt_inference_test(run_id: str, audio_array, sampling_rate: int, *, stt_config: dict) -> Dict[str, Any]:
     check_gpu_available("stt")
     resolved = resolve_test_run("stt", run_id)
+    _check_cpu_memory_budget(resolved["base_model_id"])
 
     from src.inference.stt_engine import STTEngine
     engine = STTEngine(
