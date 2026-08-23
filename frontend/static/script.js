@@ -1865,6 +1865,40 @@ function addChatMessage(text, sender) {
     return messageDiv;
 }
 
+// FIXED (2026-08-23): the three GENERATION CONFIG sliders (Temperature/
+// Top-P/Max New Tokens) had no id, no oninput handler, and their displayed
+// numbers were hardcoded static text — dragging them did nothing, and
+// getBotReply() never read them, so every real chat request silently used
+// the backend's own hardcoded defaults regardless of what the sidebar
+// showed. Mirrors onLoraDropoutInput()'s own raw-slider-to-real-value
+// convention (temperature/top_p: 0-100 -> 0.00-1.00; max tokens: direct).
+function readChatGenerationConfig() {
+    const tempEl = document.getElementById('chat-temperature');
+    const topPEl = document.getElementById('chat-top-p');
+    const maxTokensEl = document.getElementById('chat-max-tokens');
+    return {
+        temperature: tempEl ? Number(tempEl.value) / 100 : 0.7,
+        top_p: topPEl ? Number(topPEl.value) / 100 : 0.9,
+        max_new_tokens: maxTokensEl ? Number(maxTokensEl.value) : 256,
+    };
+}
+
+function onChatGenerationConfigInput() {
+    const cfg = readChatGenerationConfig();
+    const tempLabel = document.getElementById('chat-temperature-label');
+    const topPLabel = document.getElementById('chat-top-p-label');
+    const maxTokensLabel = document.getElementById('chat-max-tokens-label');
+    if (tempLabel) tempLabel.textContent = cfg.temperature.toFixed(2);
+    if (topPLabel) topPLabel.textContent = cfg.top_p.toFixed(2);
+    if (maxTokensLabel) maxTokensLabel.textContent = String(cfg.max_new_tokens);
+
+    const footer = document.getElementById('chat-generation-config-footer');
+    if (footer) {
+        footer.textContent = `Temperature ${cfg.temperature.toFixed(2)} · Top-P ${cfg.top_p.toFixed(2)} · `
+            + `Max ${cfg.max_new_tokens} tokens · Press Enter to send`;
+    }
+}
+
 async function getBotReply(userText) {
     // REAL as of §5.6 continued — was a placeholder returning a fixed
     // string. Same fetch/status-check shape as every other real call in
@@ -1873,7 +1907,7 @@ async function getBotReply(userText) {
         const response = await fetch('/api/llm/chat', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ message: userText })
+            body: JSON.stringify({ message: userText, ...readChatGenerationConfig() })
         });
         const data = await response.json();
         if (data.status === 'success') {

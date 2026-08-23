@@ -13,17 +13,23 @@
             </div>
 
             <h4 class="mt-4">GENERATION CONFIG</h4>
+            <!-- FIXED (2026-08-23): these three sliders had no id, no oninput
+                 handler, and the numbers next to them were hardcoded static
+                 text -- dragging them did nothing, and getBotReply() never
+                 read them, so every chat request silently used the backend's
+                 own hardcoded defaults regardless of what was shown here.
+                 Now real: live label update + actually sent to /api/llm/chat. -->
             <div class="slider-group">
-                <label>Temperature <span>0.70</span></label>
-                <input type="range" min="0" max="100" value="70">
+                <label>Temperature <span id="chat-temperature-label">0.70</span></label>
+                <input type="range" id="chat-temperature" min="0" max="100" value="70" oninput="onChatGenerationConfigInput()">
             </div>
             <div class="slider-group">
-                <label>Top-P <span>0.90</span></label>
-                <input type="range" min="0" max="100" value="90">
+                <label>Top-P <span id="chat-top-p-label">0.90</span></label>
+                <input type="range" id="chat-top-p" min="0" max="100" value="90" oninput="onChatGenerationConfigInput()">
             </div>
             <div class="slider-group">
-                <label>Max New Tokens <span>256</span></label>
-                <input type="range" min="0" max="512" value="256">
+                <label>Max New Tokens <span id="chat-max-tokens-label">256</span></label>
+                <input type="range" id="chat-max-tokens" min="1" max="512" value="256" oninput="onChatGenerationConfigInput()">
             </div>
 
             <h4 class="mt-4">INFERENCE STATS</h4>
@@ -75,7 +81,7 @@
                     <input type="text" placeholder="اكتب سؤالك هنا أو استخدم الميكروفون (STT)...">
                     <button class="send-btn"><i class="fas fa-paper-plane"></i></button>
                 </div>
-                <p class="input-footer">Temperature 0.70 · Top-P 0.90 · Max 256 tokens · Press Enter to send</p>
+                <p class="input-footer" id="chat-generation-config-footer">Temperature 0.70 · Top-P 0.90 · Max 256 tokens · Press Enter to send</p>
             </div>
         </div>
     </div>
