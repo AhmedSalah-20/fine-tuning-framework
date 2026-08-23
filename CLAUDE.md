@@ -1795,6 +1795,40 @@ and here it encoded something adjacent but different (formal Arabic vowelization
 unaffected by this reversal — it's an orthogonal change and remains the next real experiment
 to run, on the original (non-diacritized) text column.
 
+## §7.25 Real full LLM Kaggle run (Qwen2.5-7B) — a real overfitting point, and a real stale-metric bug found on top of it (2026-08-23)
+
+**A real, full 7B run completed**: `llm_full_run_20260823`, 960 steps/3 epochs,
+`duration_s=13068` (~3h38m). Eval loss: 1.5051 (step 200) → 1.3233 (400) → **1.2191 (600)** →
+1.2592 (800) — a real overfitting point past step 600, while training loss kept dropping
+(0.535 by step 800). Same shape §7.10 already documented once before on this dataset — a
+second, independent confirmation that ~step 600 is this data/model combination's real sweet
+spot, not a one-off.
+
+**A real, separate bug found while investigating why the saved run's own `training_result.json`
+showed the worse step-800 number as `final_eval`**: `eval_steps=200` doesn't evenly divide
+`max_steps=960`, so no `on_evaluate()` fires exactly at training's end — the last real eval
+event is step 800, not the (better) step-600 checkpoint `load_best_model_at_end=True`
+actually reloads in-place right before `train()` returns. `training_runner.py`'s
+`_write_result_file()` built `final_eval` from `self.last_eval` (whatever `on_evaluate` last
+reported), never checking whether a subsequent internal reload had made that stale. Real
+mechanism, confirmed by reading HF's own `Trainer` behavior, not guessed: the reload writes
+directly into the same model object `save_model()` saves right after — so the actual **saved
+adapter weights** were very likely the correct, better step-600 checkpoint the whole time; only
+the self-reported *metric* was wrong. `on_train_end()` was already capturing HF's own
+authoritative `state.best_metric` correctly (used for nothing, until this fix) — now
+`_write_result_file()` prefers it over the stale mid-loop value when they differ, flagged via a
+new `corrected_from_final_train_end` field. Verified with a real functional test reproducing
+this exact scenario (eval events at 200/400/600/800, a `train_end` reporting the true
+step-600 value) — confirms `final_eval` now shows `1.2191`, not `1.2592`.
+
+**Real, honest limit on this specific run**: this fix corrects *future* runs' reporting; it
+was not applied retroactively to `llm_full_run_20260823`'s own `training_result.json` on disk
+(unverified guessing at a value, even a well-reasoned one, isn't this project's own standard —
+§9). The Kaggle log's own tail (right after `[960/960 ...]`, before "TRAINING COMPLETE") should
+contain HF's own `"Loading best model from ... (score: 1.219...)"` line — the one piece of
+direct, decisive evidence for whether the saved adapter really is the step-600 checkpoint. Not
+yet confirmed as of this writing.
+
 ---
 
 # §8 Security / correctness notes
