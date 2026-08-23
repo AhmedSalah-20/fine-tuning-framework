@@ -232,9 +232,24 @@ class TrainingProgressCallback(TrainerCallback):
 
     def on_train_end(self, args, state, control, **kwargs):
         best = getattr(state, "best_metric", None)
+        # REAL bug found 2026-08-23 (LLM full Kaggle run): when
+        # load_best_model_at_end=True, HF reloads the best checkpoint's
+        # weights in-place right here at train() end — but no on_evaluate()
+        # fires again to report it, so _write_result_file()'s final_eval
+        # (built from the LAST on_evaluate event) can silently report a
+        # strictly worse, earlier checkpoint's number than what actually
+        # got saved. state.best_metric is the authoritative value; args.
+        # metric_for_best_model says which key it corresponds to (HF
+        # prefixes with "eval_" internally if not already present — same
+        # convention applied here so the label matches on_evaluate's own
+        # keys, e.g. "eval_loss"/"eval_wer").
+        metric_name = getattr(args, "metric_for_best_model", None)
+        if metric_name and not metric_name.startswith("eval_"):
+            metric_name = f"eval_{metric_name}"
         self.push("train_end", {
             **self._progress(state),
             "best_metric": float(best) if best is not None else None,
+            "best_metric_name": metric_name,
         })
         return control
 
@@ -329,6 +344,7 @@ class TrainingRunner:
         self.finished_at: Optional[float] = None
         self.last_log: Dict[str, Any] = {}
         self.last_eval: Dict[str, Any] = {}
+        self.last_train_end: Dict[str, Any] = {}
         self.history: List[Dict[str, Any]] = []
         self.trainer = None
         self.seq = 0
@@ -429,6 +445,8 @@ class TrainingRunner:
                 self.last_log = data
             elif event == "eval":
                 self.last_eval = data
+            elif event == "train_end":
+                self.last_train_end = data
             elif event == "params":          # <-- NOUVEAU Phase 4
                 self.last_params = data
         self._enqueue(frame)
@@ -717,6 +735,18 @@ class TrainingRunner:
         try:
             self._capture_peak_vram()          # <-- NOUVEAU Phase 4, avant _release_gpu()
             self.gold_dir.mkdir(parents=True, exist_ok=True)
+            final_eval = dict(self.last_eval)
+            # Real fix, 2026-08-23: prefer HF's own authoritative reloaded-
+            # best-checkpoint metric over the last mid-loop eval, when they
+            # differ — see TrainingProgressCallback.on_train_end()'s own
+            # comment for the full mechanism. Without this, a run whose
+            # max_steps isn't a multiple of eval_steps can report a worse
+            # number than the checkpoint actually saved to disk.
+            best_metric = self.last_train_end.get("best_metric")
+            best_metric_name = self.last_train_end.get("best_metric_name")
+            if best_metric is not None and best_metric_name:
+                final_eval[best_metric_name] = best_metric
+                final_eval["corrected_from_final_train_end"] = True
             payload = {
                 "run_id": self.run_id,
                 "model_type": self.model_type,
@@ -726,7 +756,7 @@ class TrainingRunner:
                 "finished_at": time.time(),
                 "duration_s": round(time.time() - (self.started_at or time.time()), 2),
                 "final_train": dict(self.last_log),
-                "final_eval": dict(self.last_eval),
+                "final_eval": final_eval,
                 # CHANGÉ: as_posix() et pas str(). str(Path(...)) écrit des
                 # antislashs sous Windows ("outputs\\adapters\\stt\\<run_id>").
                 # Relu sous Linux (Kaggle), Path() en fait UN SEUL nom de
