@@ -120,7 +120,7 @@ closed item lives in §7 — this list is deliberately short, not a second copy 
 | **OI-17** | Orphaned: `frontend/pages/`, `src/unified_pipeline.py` | §3 |
 | **OI-18** | `drop_empty_columns` never run against real data with a genuinely empty column | §10 P1.1 |
 | **OI-19** | ✅ Closed (2026-08-20) — real `README.md` (project overview, real two-venv install, running instructions) and `docs/PRACTICAL_GUIDE.md` (per-tab workflow guide, real troubleshooting from actual incidents) written | §7.18 |
-| **OI-20** | Latent: `apply_preset()` assigns the module-level `LORA_PRESETS` list directly, not a copy | §3 |
+| **OI-20** | ✅ Closed (2026-08-23) — `apply_preset()` now assigns `copy.deepcopy(value)` per key instead of the module-level `LORA_PRESETS` list/dict directly, preventing a shared mutable reference (e.g. `target_modules`) from leaking into the preset table itself. | §3, §7.23 |
 | **OI-27** | No periodic checkpointing in `ChatterboxTrainer` — only saves once, at the end | §7.7 |
 | **OI-28** | ✅ Closed — full 300-row val set now used for TTS eval | §7.7 |
 | **OI-29** | DeepSpeed/FSDP wiring verified, real multi-GPU sharding not yet validated | `distributed_training.py`, §7.9 |
