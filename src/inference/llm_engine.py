@@ -72,8 +72,21 @@ class LLMEngine(BaseEngine):
 
         if use_4bit:
             from src.base.config_manager import build_quantization_config_from_dict
+            # FIXED (2026-08-24): build_quantization_config_from_dict() does
+            # its OWN separate peft_cfg.get("use_4bit") check internally --
+            # redundant with, and silently overridden by, the resolved
+            # `use_4bit` above whenever self.use_4bit_override was used with
+            # an otherwise-empty/self.config-less peft_cfg (e.g. a bare
+            # LLMEngine({}, use_4bit=True, device="cuda") call). Real,
+            # confirmed crash: the inner check saw peft_cfg.get("use_4bit")
+            # as falsy, returned bnb_config=None, and the 7B model loaded in
+            # full fp16 (~14GB) instead of 4-bit (~5.5GB) -- a real CUDA OOM
+            # on a 16GB T4, not a capacity problem. Passing the ALREADY-
+            # resolved use_4bit through explicitly keeps the two checks from
+            # disagreeing, regardless of what peft_cfg itself contains.
             bnb_config = build_quantization_config_from_dict(
-                peft_cfg, bf16=bool(self.config.get("training", {}).get("bf16"))
+                {**peft_cfg, "use_4bit": True},
+                bf16=bool(self.config.get("training", {}).get("bf16")),
             )
             model = AutoModelForCausalLM.from_pretrained(
                 model_id, quantization_config=bnb_config, device_map={"": 0},
