@@ -265,23 +265,8 @@ quickly on a small scale locally, then scale up with confidence.
 
 
 
-## Current status
-
-Every core workflow — Data & Model Setup, LoRA & Quantization, Grid Search, Optuna, Benchmarking,
-Voice Chatbot, Executive Overview — is built and confirmed working locally for all three
-modalities, with real results, not just working code paths. Full detail, including every real
-bug found and fixed along the way, lives in **`CLAUDE.md`** — a genuinely complete engineering
-log, not a summary. Two Kaggle-side training runs (a scaled-up STT model, an LLM
-hyperparameter sweep) were in progress as of the last local session; check `CLAUDE.md`'s own
-`§0.2` for their current status rather than assuming either finished.
-
----
-
 ## Documentation
 
 - **This file** — what the project is, how to install and run it.
 - **[`PRACTICAL_GUIDE.md`](PRACTICAL_GUIDE.md)** — how to actually use it: building
   a dataset, launching training, reading Benchmarking results, using the Voice Chatbot.
-- **`CLAUDE.md`** — the full engineering log: every architecture decision, every real bug and
-  its fix, current status of every component. The authoritative source for "is X actually
-  done" — if this README and `CLAUDE.md` ever disagree, trust `CLAUDE.md`.
