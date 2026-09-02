@@ -1,0 +1,7 @@
+{
+    "directeur@ooredoo.tn": {
+        "password": "scrypt:32768:8:1$03gTzC50ROHKk3vV$bf5306758b4697afe7eeeadf516a1ea187ea7ea9cb35726d6be579297c834081bdde73d6b280806a68a5a13dc8516def7e19cf635b347d5de5c537981f56791f",
+        "role": "Administrateur",
+        "status": "active"
+    }
+}
