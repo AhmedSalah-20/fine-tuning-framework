@@ -91,9 +91,8 @@ frontend/static/generated_audio/
 # Real per-deployment user data — never shared source, hashed or not.
 # See backend/users_db.example.json for the expected shape / bootstrap
 # default; the real file is created automatically on first run.
-# =========================
 backend/users_db.json
-
+backend/users_db.*.json
 # =========================
 # Build
 # =========================
