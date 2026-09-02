@@ -263,39 +263,7 @@ point given what this was actually developed against.
 The intended workflow is **local first, Kaggle after**: prove the pipeline works cheaply and
 quickly on a small scale locally, then scale up with confidence.
 
----
 
-## Project structure
-
-```
-ooredoo-ai-framework/
-├── backend/
-│   └── app.py                  # the main FastAPI app — routes, auth, everything
-├── tts_service/
-│   ├── app.py                  # standalone Chatterbox TTS microservice
-│   └── requirements.txt        # separate venv-chatterbox dependencies
-├── frontend/
-│   ├── templates/               # Jinja2 templates (one per tab)
-│   └── static/                  # script.js, style.css, generated_audio/
-├── src/
-│   ├── base/                    # shared infra: config, training orchestration,
-│   │                            #   persistence, benchmarking, deployment
-│   ├── pipelines/                # STTPipeline / LLMPipeline / TTSPipeline
-│   ├── trainers/                 # one trainer per model type + TTS architecture
-│   └── inference/                 # STTEngine / LLMEngine / TTSClient (Chatterbox,
-│                                  #   HTTP to tts_service) / SpeechT5Engine (in-
-│                                  #   process) — routed per-call by tts_router.py's
-│                                  #   TTSEngineRegistry based on the deployed
-│                                  #   adapter's own recorded architecture
-├── configs/                     # one YAML per modality, plus inference_config.yaml
-├── outputs/                     # Gold datasets, trained adapters, run results
-│                                # (not committed — see .gitignore)
-├── .env.example                 # template for your .env file — copy and fill in
-├── requirements.txt             # main venv
-└── CLAUDE.md                    # full engineering log — see below
-```
-
----
 
 ## Current status
 
