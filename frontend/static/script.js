@@ -47,7 +47,6 @@ const PIPELINE_SCHEMA = {
 
             { key: "lowercase", label: "Lowercase Text", type: "boolean", default: true, group: "Text Cleaning" },
             { key: "remove_punctuation", label: "Remove Punctuation", type: "boolean", default: true, group: "Text Cleaning" },
-            { key: "clean_regex", label: "Clean Regex", type: "text", default: '[,\\?\\.\\!\\-\\;\\:\\"\\%""]', group: "Text Cleaning", fullWidth: true },
             { key: "fix_encoding", label: "Fix Encoding (ftfy)", type: "boolean", default: true, group: "Text Cleaning" },
 
             { key: "deduplicate", label: "Deduplicate (audio hash)", type: "boolean", default: true, group: "Filtering" },
@@ -632,6 +631,7 @@ async function launchTraining(event) {
 
     const pipelineType = document.getElementById('lora-pipeline-type').value;
     const runId = document.getElementById('lora-run-id').value.trim();
+    const trainingRunName = document.getElementById('training-run-name')?.value.trim() || '';  // NEW: custom training name
     const statusEl = document.getElementById('lora-status-text');
 
     if (!runId) {
@@ -670,6 +670,7 @@ async function launchTraining(event) {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
                 run_id: runId,
+                training_run_name: trainingRunName,  // NEW: custom name
                 environment: document.getElementById('lora-environment').value,
                 preset: loraSelectedPreset,
                 overrides,
@@ -792,6 +793,7 @@ async function launchOptuna(event) {
 
     const pipelineType = document.getElementById('lora-pipeline-type').value;
     const runId = document.getElementById('lora-run-id').value.trim();
+    const trainingRunName = document.getElementById('training-run-name')?.value.trim() || '';  // NEW
     const statusEl = document.getElementById('lora-status-text');
 
     if (!runId) {
@@ -821,6 +823,7 @@ async function launchOptuna(event) {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 run_id: runId,
+                training_run_name: trainingRunName,  // NEW
                 base_overrides: baseOverrides,
                 n_trials: nTrials,
                 metric: metric,
@@ -931,6 +934,7 @@ async function launchGridSearch(event) {
 
     const pipelineType = document.getElementById('lora-pipeline-type').value;
     const runId = document.getElementById('lora-run-id').value.trim();
+    const trainingRunName = document.getElementById('training-run-name')?.value.trim() || '';  // NEW
     const statusEl = document.getElementById('lora-status-text');
 
     if (!runId) {
@@ -959,6 +963,7 @@ async function launchGridSearch(event) {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
                 run_id: runId,
+                training_run_name: trainingRunName,  // NEW
                 environment: document.getElementById('lora-environment').value,
                 preset: loraSelectedPreset,
                 base_overrides: baseOverrides,
@@ -1134,6 +1139,13 @@ function switchTab(tabId) {
         initInferenceTestTab();
     }
 
+    // NEW (Evaluation, per l'encadrant): initialize evaluation tab
+    if (tabId === 'evaluation') {
+        // Tab opens blank - user selects model type and run
+        document.getElementById('eval-results-container').style.display = 'none';
+        document.getElementById('eval-error').style.display = 'none';
+    }
+
     // 4. Highlight clicked button (kenu mawjoud)
     const activeBtn = document.querySelector(`.menu-btn[onclick="switchTab('${tabId}')"]`);
     if (activeBtn) {
@@ -1150,7 +1162,8 @@ function switchTab(tabId) {
         'chatbot': '<i class="fas fa-comment-dots"></i> Voice Chatbot',
         'benchmarking': '<i class="fas fa-balance-scale"></i> Benchmarking',
         'user-management': '<i class="fas fa-users-cog"></i> User Management',
-        'inference-test': '<i class="fas fa-vial"></i> Inference Test'
+        'inference-test': '<i class="fas fa-vial"></i> Inference Test',
+        'evaluation': '<i class="fas fa-chart-line"></i> Evaluation'
     };
     
     const pageTitle = document.getElementById('page-title');
@@ -1702,6 +1715,11 @@ window.onload = () => {
 // ==========================================
 // 3. RUN AUTOMATED PIPELINES (STT / LLM / TTS)
 // ==========================================
+
+// Global variables to track ongoing pipeline request
+let currentPipelineRequest = null;
+let currentPipelineType = null;
+
 async function runPipeline(event) {
     event.preventDefault();
     
@@ -1716,8 +1734,18 @@ async function runPipeline(event) {
         return;
     }
 
+    // Get custom dataset name (optional)
+    const datasetName = document.getElementById('dataset-name')?.value.trim() || '';
+
     // --- JDID: Nejbdou les valeurs mtaa l'Advanced Settings ---
     const advancedConfig = collectAdvancedConfig();
+
+    // Toggle buttons: Hide Start, Show Stop
+    document.getElementById('btn-start-pipeline').style.display = 'none';
+    document.getElementById('btn-stop-pipeline').style.display = 'inline-block';
+    
+    // Store current pipeline type
+    currentPipelineType = pipelineType;
 
     statusText.innerHTML = "⏳ Processing... Please wait.";
     statusText.style.color = "#3b82f6";
@@ -1734,14 +1762,20 @@ async function runPipeline(event) {
 
     try {
         // 3. Nab3thou l'requête dynamique lel Backend
+        // Use AbortController for cancellation
+        const controller = new AbortController();
+        currentPipelineRequest = controller;
+        
         const response = await fetch(apiUrl, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ 
                 source: datasetSource,
                 dataset_path: datasetPath,
+                dataset_name: datasetName,  // NEW: custom name
                 advanced_config: advancedConfig // <-- Zidna hethi
-            })
+            }),
+            signal: controller.signal
         });
 
         const data = await response.json();
@@ -1809,12 +1843,86 @@ async function runPipeline(event) {
             statusText.style.color = "#dc2626";
         }
     } catch (error) {
+        if (error.name === 'AbortError') {
+            statusText.innerHTML = '⚠️ Pipeline stopped by user.';
+            statusText.style.color = '#f59e0b';
+        } else {
         alert("Connection error: " + error.message);
         statusText.innerHTML = "❌ Connection failed.";
         statusText.style.color = "#dc2626";
+        }
+    } finally {
+        document.getElementById('btn-start-pipeline').style.display = 'inline-block';
+        document.getElementById('btn-stop-pipeline').style.display = 'none';
+        currentPipelineRequest = null;
+        currentPipelineType = null;
     }
-
 }
+
+async function stopPipeline(event) {
+    try {
+        event.preventDefault();
+        
+        console.log('Stop button clicked');
+        console.log('currentPipelineType:', currentPipelineType);
+        console.log('currentPipelineRequest:', currentPipelineRequest);
+        
+        if (!currentPipelineType) {
+            alert('No pipeline is currently running');
+            return;
+        }
+
+        if (!confirm('Are you sure you want to stop the preprocessing?')) {
+            return;
+        }
+
+        const statusText = document.getElementById('pipeline-status-text');
+        statusText.innerHTML = '⏳ Stopping pipeline...';
+        statusText.style.color = '#f59e0b';
+
+        // Call the backend stop endpoint
+        try {
+            const response = await fetch(`/api/pipeline/${currentPipelineType}/stop`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' }
+            });
+            
+            const result = await response.json();
+            
+            if (response.ok) {
+                statusText.innerHTML = '❌ Pipeline stopped by user';
+                statusText.style.color = '#dc2626';
+                console.log('Pipeline stop successful:', result);
+            } else {
+                statusText.innerHTML = `⚠️ Stop failed: ${result.message || 'Unknown error'}`;
+                statusText.style.color = '#f59e0b';
+            }
+        } catch (stopError) {
+            console.error('Error calling stop endpoint:', stopError);
+            statusText.innerHTML = '⚠️ Stop request failed';
+            statusText.style.color = '#f59e0b';
+        }
+        
+        // Also abort the fetch request on the frontend
+        if (currentPipelineRequest) {
+            currentPipelineRequest.abort();
+        }
+        
+        // Reset buttons
+        document.getElementById('btn-start-pipeline').style.display = 'inline-block';
+        document.getElementById('btn-stop-pipeline').style.display = 'none';
+        currentPipelineRequest = null;
+        currentPipelineType = null;
+    } catch (error) {
+        console.error('Error in stopPipeline:', error);
+        alert('Error stopping pipeline: ' + error.message);
+    }
+}
+
+// Make it globally accessible for inline onclick
+window.stopPipeline = stopPipeline;
+
+
 // ==========================================
 // VOICE CHATBOT (§5.6, NEW 2026-08-XX)
 // ==========================================
@@ -3366,4 +3474,211 @@ async function runTtsInferenceTest() {
     } catch (err) {
         itSetStatus('error', 'Erreur de connexion : ' + err.message);
     }
+}
+
+
+// ============================================================================
+// EVALUATION Interface Functions - SIMPLE VERSION
+// Just show training metrics when model is selected
+// ============================================================================
+
+let currentTrainedModels = [];
+
+/**
+ * Load trained models for selected model type
+ */
+async function loadTrainedModels() {
+    const modelType = document.getElementById('eval-model-type').value;
+    const trainedModelSelect = document.getElementById('eval-trained-model');
+    
+    // Reset
+    trainedModelSelect.innerHTML = '<option value="">-- Sélectionner un modèle --</option>';
+    document.getElementById('eval-results-container').style.display = 'none';
+    currentTrainedModels = [];
+    
+    if (!modelType) return;
+    
+    try {
+        const response = await fetch(`/api/evaluation/trained-models/${modelType}`);
+        const data = await response.json();
+        
+        if (data.status === 'success' && data.trained_models.length > 0) {
+            currentTrainedModels = data.trained_models;
+            
+            data.trained_models.forEach((model, index) => {
+                const option = document.createElement('option');
+                option.value = index;  // Use index to reference the model
+                option.textContent = model.run_id;
+                trainedModelSelect.appendChild(option);
+            });
+        } else {
+            trainedModelSelect.innerHTML = '<option value="">Aucun modèle entrainé trouvé</option>';
+        }
+        
+    } catch (error) {
+        console.error('Error loading trained models:', error);
+        showEvaluationError('Erreur lors du chargement des modèles: ' + error.message);
+    }
+}
+
+/**
+ * Show metrics when model is selected
+ */
+function showModelMetrics() {
+    const modelIndex = document.getElementById('eval-trained-model').value;
+    
+    if (!modelIndex || modelIndex === '') {
+        document.getElementById('eval-results-container').style.display = 'none';
+        return;
+    }
+    
+    const model = currentTrainedModels[parseInt(modelIndex)];
+    if (!model) return;
+    
+    const metrics = model.metrics || {};
+    const modelType = model.model_type;
+    
+    // Show main metrics
+    const mainMetricsHtml = [];
+    
+    // Add metrics based on what's available
+    if (metrics.accuracy !== undefined) {
+        mainMetricsHtml.push(createMetricCard('Accuracy', metrics.accuracy, '%', 'success'));
+    }
+    if (metrics.precision !== undefined) {
+        mainMetricsHtml.push(createMetricCard('Precision', metrics.precision, '%', 'success'));
+    }
+    if (metrics.recall !== undefined) {
+        mainMetricsHtml.push(createMetricCard('Recall', metrics.recall, '%', 'success'));
+    }
+    if (metrics.f1_score !== undefined) {
+        mainMetricsHtml.push(createMetricCard('F1-Score', metrics.f1_score, '%', 'success'));
+    }
+    if (metrics.wer !== undefined) {
+        mainMetricsHtml.push(createMetricCard('WER', metrics.wer, '%', 'warning'));
+    }
+    if (metrics.cer !== undefined) {
+        mainMetricsHtml.push(createMetricCard('CER', metrics.cer, '%', 'warning'));
+    }
+    if (metrics.perplexity !== undefined) {
+        mainMetricsHtml.push(createMetricCard('Perplexity', metrics.perplexity, '', 'info'));
+    }
+    if (metrics.eval_loss !== undefined) {
+        mainMetricsHtml.push(createMetricCard('Eval Loss', metrics.eval_loss, '', 'info'));
+    }
+    if (metrics.mel_loss !== undefined) {
+        mainMetricsHtml.push(createMetricCard('Mel Loss', metrics.mel_loss, '', 'info'));
+    }
+    
+    // If no metrics, show message
+    if (mainMetricsHtml.length === 0) {
+        mainMetricsHtml.push(`
+            <div class="alert alert-info" style="grid-column: 1 / -1;">
+                <i class="fas fa-info-circle"></i>
+                <div>
+                    <strong>Aucune métrique trouvée</strong>
+                    <p>Les métriques d'entraînement n'ont pas été sauvegardées pour ce modèle.</p>
+                </div>
+            </div>
+        `);
+    }
+    
+    document.getElementById('eval-main-metrics').innerHTML = mainMetricsHtml.join('');
+    
+    // Show model info
+    const detailedMetricsHtml = [];
+    detailedMetricsHtml.push(`<div class="metric-item"><strong>Modèle:</strong> ${model.run_id}</div>`);
+    detailedMetricsHtml.push(`<div class="metric-item"><strong>Type:</strong> ${modelType.toUpperCase()}</div>`);
+    detailedMetricsHtml.push(`<div class="metric-item"><strong>Chemin adapter:</strong> ${model.adapter_path}</div>`);
+    
+    if (metrics.best_checkpoint) {
+        detailedMetricsHtml.push(`<div class="metric-item"><strong>Meilleur checkpoint:</strong> ${metrics.best_checkpoint}</div>`);
+    }
+    
+    if (metrics.note) {
+        detailedMetricsHtml.push(`<div class="metric-item" style="grid-column: 1 / -1; color: #e67e22;"><strong>Note:</strong> ${metrics.note}</div>`);
+    }
+    
+    document.getElementById('eval-detailed-metrics').innerHTML = detailedMetricsHtml.join('');
+    
+    // Hide samples section
+    document.getElementById('eval-samples-container').innerHTML = `
+        <p style="color: #7f8c8d; text-align: center; padding: 20px;">
+            <i class="fas fa-info-circle"></i><br><br>
+            Les métriques d'entraînement sont affichées ci-dessus.<br>
+            Pour voir les prédictions détaillées, lancez une évaluation complète avec un jeu de test.
+        </p>
+    `;
+    
+    // Show results
+    document.getElementById('eval-results-container').style.display = 'block';
+}
+
+/**
+ * Create metric card HTML
+ */
+function createMetricCard(label, value, unit, type = '') {
+    return `
+        <div class="metric-card ${type}">
+            <div class="metric-label">${label}</div>
+            <div>
+                <span class="metric-value">${value.toFixed(2)}</span>
+                <span class="metric-unit">${unit}</span>
+            </div>
+        </div>
+    `;
+}
+
+/**
+ * Show evaluation error
+ */
+function showEvaluationError(message) {
+    document.getElementById('eval-error-message').textContent = message;
+    document.getElementById('eval-error').style.display = 'flex';
+}
+
+/**
+ * Export evaluation results as JSON
+ */
+function exportEvaluationJSON() {
+    if (!currentEvaluationResult) {
+        alert('Aucun résultat à exporter');
+        return;
+    }
+    
+    const dataStr = JSON.stringify(currentEvaluationResult, null, 2);
+    const dataBlob = new Blob([dataStr], { type: 'application/json' });
+    const url = URL.createObjectURL(dataBlob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `evaluation_${currentEvaluationResult.model_type}_${currentEvaluationResult.trained_model_run_id}_${Date.now()}.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+}
+
+/**
+ * Export evaluation metrics as CSV
+ */
+function exportEvaluationCSV() {
+    if (!currentEvaluationResult) {
+        alert('Aucun résultat à exporter');
+        return;
+    }
+    
+    const metrics = currentEvaluationResult.metrics;
+    let csv = 'Metric,Value\n';
+    
+    for (const [key, value] of Object.entries(metrics)) {
+        if (typeof value === 'number') {
+            csv += `${key},${value}\n`;
+        }
+    }
+    
+    const blob = new Blob([csv], { type: 'text/csv' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `metrics_${currentEvaluationResult.model_type}_${currentEvaluationResult.trained_model_run_id}_${Date.now()}.csv`;
+    link.click();
+    URL.revokeObjectURL(url);
 }

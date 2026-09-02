@@ -1,4 +1,4 @@
-dataset:
+﻿dataset:
   huggingface: "linagora/linto-dataset-audio-ar-tn"  
   # Dataset splits
   train_split: "train"
@@ -36,7 +36,7 @@ dataset:
   # STT run, same "prove it small first" workflow this project always uses.
   lowercase: false
   remove_punctuation: false
-  clean_regex: '[,\?\.\!\-\;\:\"\%“”]'
+  clean_regex: '[,\?\.\!\-\;\:\"\%""،؟؛]'
 
   # JDID (Point 4): fix_encoding — corrige le mojibake (ftfy) sur le texte AVANT
   # remove_punctuation/lowercase. besoin: pip install ftfy

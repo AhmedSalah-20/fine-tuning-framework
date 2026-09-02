@@ -14,18 +14,31 @@ import uuid
 from datetime import datetime
 
 
-def save_gold_dataset(pipeline_type: str, gold_splits: dict, output_root: str = "outputs/gold") -> dict:
+def save_gold_dataset(pipeline_type: str, gold_splits: dict, output_root: str = "outputs/gold", custom_name: str = None) -> dict:
     """
     Sauvegarde les splits Gold (train/val) sur disque via Dataset.save_to_disk().
 
     gold_splits: dict kima {"train": Dataset, "val": Dataset} — splits fihom None
     yetsaltou (ex: TTS/LLM 3andhom ken train/val, mafihomch test fel gold).
+    
+    custom_name: Optional custom name for the dataset. If provided, uses format:
+                 {custom_name}_{timestamp}_{short_uuid} to avoid collisions.
+                 If not provided, uses default format: {pipeline_type}_{timestamp}_{short_uuid}
 
     Retourne: {"run_id": str, "paths": {"train": "...", "val": "..."}}
     Ken save_to_disk() fail (permissions, disque plein...), traba3 exception —
     l'appelant (app.py) houwa elli ye5tar ken yban erreur wela ykhalliha warning.
     """
-    run_id = f"{pipeline_type}_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    short_uuid = uuid.uuid4().hex[:6]
+    
+    if custom_name and custom_name.strip():
+        # Use custom name with timestamp and uuid to avoid collisions
+        run_id = f"{custom_name.strip()}_{timestamp}_{short_uuid}"
+    else:
+        # Default format
+        run_id = f"{pipeline_type}_{timestamp}_{short_uuid}"
+    
     run_dir = os.path.join(output_root, pipeline_type, run_id)
     os.makedirs(run_dir, exist_ok=True)
 

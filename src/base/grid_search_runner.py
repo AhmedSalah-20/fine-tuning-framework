@@ -95,15 +95,32 @@ def expand_grid(base_overrides: Dict[str, Any], grid_axes: Dict[str, List[Any]])
     return cells
 
 
-def _mint_training_run_id(model_type: str) -> str:
+def _mint_training_run_id(model_type: str, custom_name: str = None, cell_index: int = None) -> str:
     """Même forme EXACTE que app.py's start_training() (bug #9) — délibérément
     dupliqué plutôt qu'importé depuis app.py, pour ne pas faire dépendre
-    src/base/ (importé par app.py) de app.py (dépendance circulaire)."""
-    return f"{model_type}_train_{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:6]}"
+    src/base/ (importé par app.py) de app.py (dépendance circulaire).
+    NEW: Support custom name and cell index for grid search."""
+    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    short_uuid = uuid.uuid4().hex[:6]
+    
+    if custom_name and custom_name.strip():
+        if cell_index is not None:
+            return f"{custom_name.strip()}_cell{cell_index}_train_{timestamp}_{short_uuid}"
+        else:
+            return f"{custom_name.strip()}_train_{timestamp}_{short_uuid}"
+    else:
+        return f"{model_type}_train_{timestamp}_{short_uuid}"
 
 
-def _mint_sweep_id(model_type: str) -> str:
-    return f"sweep_{model_type}_{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:6]}"
+def _mint_sweep_id(model_type: str, custom_name: str = None) -> str:
+    """Generate sweep ID, optionally using custom name."""
+    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    short_uuid = uuid.uuid4().hex[:6]
+    
+    if custom_name and custom_name.strip():
+        return f"{custom_name.strip()}_sweep_{timestamp}_{short_uuid}"
+    else:
+        return f"sweep_{model_type}_{timestamp}_{short_uuid}"
 
 
 # ---------------------------------------------------------------------------
@@ -144,8 +161,9 @@ class GridSearchRunner:
         base_overrides: Dict[str, Any],
         grid_axes: Dict[str, List[Any]],
         config_map: Dict[str, Any],
+        custom_name: Optional[str] = None,  # NEW: custom training run name
     ):
-        self.sweep_id = _mint_sweep_id(model_type)
+        self.sweep_id = _mint_sweep_id(model_type, custom_name)
         self.model_type = model_type
         self.dataset_run_id = dataset_run_id
         self.source_gold_dir = source_gold_dir
@@ -153,6 +171,7 @@ class GridSearchRunner:
         self.preset = preset
         self.grid_axes = grid_axes
         self._config_map = config_map  # référence au yaml chargé par app.py — jamais mutée (voir merged())
+        self.custom_name = custom_name  # NEW: store for cell ID generation
 
         self.cells = expand_grid(base_overrides, grid_axes)
         self.total = len(self.cells)
@@ -237,7 +256,7 @@ class GridSearchRunner:
                 with self._lock:
                     self.current_index = i
 
-                training_run_id = _mint_training_run_id(self.model_type)
+                training_run_id = _mint_training_run_id(self.model_type, self.custom_name, i)
                 with self._lock:
                     self.current_training_run_id = training_run_id
 

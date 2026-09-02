@@ -11,21 +11,22 @@
 # No Python source changes needed for a new fine-tune to go live.
 
 stt:
-  # REVERTED (2026-08-20): the real Kaggle whisper-large-v3 adapter was
-  # tested directly on this machine and confirmed, twice, cleanly, not to
-  # fit — CUDA out of memory at 2.42 GiB allocated, alone, with nothing
-  # else loaded. Not a bug to keep chasing — this specific model is real
-  # and correct, it just belongs on Kaggle, the same way it needed Kaggle
-  # to train in the first place. Back to the small, local-safe adapter
-  # that already worked earlier tonight. No model_id override needed here
-  # — whisper-small is already stt_engine.py's own built-in default.
-  # ⚠️ Real, separate finding worth checking when there's time: on the
-  # last test, this exact path did not exist on disk, and the app fell
-  # back to the untrained base model — the pipeline still worked, just
-  # without the real fine-tuning applied. Confirm this folder is actually
-  # there before assuming STT quality matches the original training run.
+  # REPLACED (2026-08-24): the previous path above didn't exist on disk at
+  # all (this file's own prior comment already flagged that), meaning STT
+  # was silently running on the untrained base Whisper model this whole
+  # time. Replaced with a REAL, genuinely-trained-on-this-machine adapter:
+  # whisper-small + LoRA, 411 real train / 45 real val rows (a 500-sample
+  # slice of linagora/linto-dataset-audio-ar-tn, Silver-filtered), 6-epoch
+  # target. Stopped early at step 107/150 (checkpoint-100 kept — the best
+  # by eval_loss, 1.8381 vs. checkpoint-90's 1.8483) per an explicit
+  # decision: eval_wer was flat/noisy (1.77 at step 30 -> 1.93 at step 90,
+  # not trending down) and each further eval pass was taking longer than
+  # useful given the goal here was proving the Voice Chatbot works
+  # end-to-end with a real local adapter, not chasing best WER at this
+  # small a scale. No model_id override needed — whisper-small is already
+  # stt_engine.py's own built-in default.
   adapter_path: "C:\\Users\\ahmed\\Desktop\\ooredoo-ai-framework-main\\ooredoo-ai-framework\\\
-    outputs\\adapters\\stt\\stt_train_20260802_095938_a45f79"
+    outputs\\adapters\\stt\\stt_local_500rows_6ep"
 
 llm:
   # REVERTED (2026-08-20): the real Kaggle 7B adapter was tested directly
@@ -37,7 +38,7 @@ llm:
   # that already worked earlier tonight.
   model_id: "Qwen/Qwen2.5-0.5B-Instruct"
   adapter_path: "C:\\Users\\ahmed\\Desktop\\ooredoo-ai-framework-main\\ooredoo-ai-framework\\\
-    outputs\\adapters\\llm\\llm_train_20260804_045059_785cc1"
+    outputs\\adapters\\llm\\llm_single_20ep_qwen05b"
   use_4bit: false
 
 tts:
@@ -47,7 +48,7 @@ tts:
   # from Kaggle's Output panel. This is Ahmed's own local path — anyone
   # else running this framework needs to point this at THEIR own copy.
   adapter_path: "C:\\Users\\ahmed\\Desktop\\ooredoo-ai-framework-main\\ooredoo-ai-framework\\\
-    outputs\\adapters\\tts\\tts_single_t00_20260823_143314_ab70bd"
+    outputs\\adapters\\tts\\tts_single_t00_20260823_155725_47ea8b"
   # A real local .wav clip for voice conditioning — Chatterbox clones
   # voice AND speaking style from this file, so the choice genuinely
   # matters (§7.8's real, tested finding, not a guess). CONFIRMED

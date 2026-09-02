@@ -250,6 +250,23 @@
     📊 Open MLflow
 </a>
 
+    <!-- TRAINING NAME FIELD (NEW) -->
+    <div class="card config-card" style="margin-top: 16px;">
+        <h3><i class="fas fa-tag red-text"></i> Training Name</h3>
+        <p>Give your training run a custom name to easily find it later</p>
+        <div class="config-row">
+            <label style="font-size:12px; font-weight:600; color:#64748b; display:block; margin-bottom:4px;">
+                🏷️ Training Run Name
+                <span style="font-weight:400; color:#94a3b8;">(optional - auto-generated if empty)</span>
+            </label>
+            <input type="text" id="training-run-name" placeholder="ex: darija_llm_v1, stt_experiment_01" 
+                   style="width:100%; box-sizing:border-box; padding:10px; border:1px solid #cbd5e1; border-radius:6px; font-size:13px;">
+            <small style="display:block; margin-top:4px; font-size:11px; color:#6b7280;">
+                Used for Single Training, Grid Search, and Optuna runs
+            </small>
+        </div>
+    </div>
+
     <div class="launch-bar">
         <span class="config-summary" id="lora-config-summary">Config: <strong>loading...</strong></span>
         <button class="btn-primary launch-btn" id="single-launch-btn" onclick="launchTraining(event)"><i class="fas fa-rocket"></i> Launch Training Engine</button>

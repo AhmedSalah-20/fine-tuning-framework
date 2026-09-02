@@ -7,6 +7,31 @@ Assumes the app is already installed and running — see the main `README.md` if
 
 ---
 
+## Quick Reference Cheat Sheet
+
+Common tasks at a glance — full details for each step are in the sections below.
+
+| Task | Where | Key input needed |
+|---|---|---|
+| Build a Gold dataset | **Data & Model Setup** tab | Source type + path/repo id |
+| Start a single training run | **LoRA & Quantization** tab | `run_id` from step above |
+| Sweep hyperparameters automatically | **LoRA & Quantization** tab → Grid Search or Optuna | `run_id` + axes/values or trial count |
+| Try a run's output before deploying | **Inference Test** tab | Select run from list |
+| Compare runs & pick the best | **Benchmarking** tab | Select 2+ runs |
+| Deploy a run to the live chatbot | **Benchmarking** tab → Deploy button | Winning run selected |
+| Talk to the trained assistant | **Voice Chatbot** tab | `tts_service` running (for audio replies) |
+| Check GPU/RAM/disk health | **Executive Overview** tab | — |
+| Change which adapter is live | Edit `configs/inference_config.yaml` | New adapter path |
+
+### run_id format
+
+Every dataset build and training run generates a unique `run_id` — e.g. `tts_20260819_211604_c56afd`.
+The format is `{type}_{YYYYMMDD}_{HHMMSS}_{6-char-hash}`. Dataset ids and training run ids are
+different objects but share the same parent folder on disk (`outputs/gold/{type}/` and
+`outputs/adapters/{type}/` respectively). The UI always shows which kind is which.
+
+---
+
 ## Roles
 
 Two roles, chosen at login:
@@ -16,6 +41,52 @@ Two roles, chosen at login:
   Quantization, Active Training, Inference Test, Benchmarking, Voice Chatbot, Executive
   Overview. This guide covers those tabs — an Administrateur account sees the identical
   workflow for all of them, plus its own separate User Management panel.
+
+
+## Configuration Reference
+
+The framework has two layers of configuration — training config (what the model trains on)
+and inference config (what the live chatbot uses). These are deliberately separate so you can
+train many runs without touching the live deployment.
+
+### Training configs (`configs/*.yaml`)
+
+Each modality has its own config file with sensible local defaults:
+
+| File | Controls | Key fields to know |
+|---|---|---|
+| `configs/llm_config.yaml` | LLM training | `model_id`, `lora_r`, `lora_alpha`, `max_samples`, `num_train_epochs` |
+| `configs/stt_config.yaml` | Whisper STT training | `model_id`, `lora_r`, `max_samples`, `language` |
+| `configs/tts_config.yaml` | TTS training (both architectures) | `architecture`, `num_train_epochs`, `max_samples` |
+
+You generally don't need to edit these directly — the LoRA & Quantization tab's UI controls
+override the relevant fields per run. Editing the files is only useful for changing defaults
+that aren't exposed in the UI (e.g. `language` for STT).
+
+### Inference config (`configs/inference_config.yaml`)
+
+This is the **single most important file to update after training** — it tells the live Voice
+Chatbot which adapter to load for each modality.
+
+```yaml
+stt:
+  adapter_path: "path/to/your/stt/adapter"   # folder saved by a real STT training run
+
+llm:
+  model_id: "Qwen/Qwen2.5-0.5B-Instruct"     # base model — must match what the adapter was trained against
+  adapter_path: "path/to/your/llm/adapter"
+  use_4bit: false                             # set true only if model doesn't fit in VRAM otherwise
+
+tts:
+  adapter_path: "path/to/your/tts/adapter"   # Chatterbox or SpeechT5 adapter
+  reference_audio_path: "path/to/voice.wav"  # reference clip for Chatterbox voice cloning
+  speecht5_device: "cpu"                     # use "cuda" only if you have confirmed VRAM headroom
+  speecht5_max_length: 1024
+```
+
+The Benchmarking tab's **Deploy** button writes this file automatically — you only need to
+edit it by hand if you want to point at an adapter that isn't in the framework's own
+`outputs/` folder (e.g. a Kaggle-downloaded adapter).
 
 ---
 
@@ -156,6 +227,44 @@ new dataset actually got built before assuming a training launch is using stale 
 
 ---
 
+## Kaggle workflow
+
+For full-scale training (large models, full datasets, multi-epoch runs) that won't fit on a
+local GPU, the recommended path is Kaggle. The same code and configs run unchanged — only the
+numbers change.
+
+### Setting up on Kaggle
+
+1. Upload the repo as a Kaggle Dataset or fork the project notebook.
+2. Set your `HF_TOKEN` as a Kaggle Secret (Settings → Secrets → Add) — never paste it
+   directly into a notebook cell that will be committed.
+3. In the notebook, activate the matching venv or install dependencies inline:
+   ```python
+   !pip install -r requirements.txt -q
+   # PyTorch is pre-installed on Kaggle GPU sessions — don't reinstall it
+   ```
+4. Run `src/trainers/chatterbox_sweep.py` for TTS sweeps (has its own `--mode` argument:
+   `single`, `grid`, or `optuna`), or call the backend training routes directly via
+   `requests` for STT/LLM.
+
+### Downloading results back to local
+
+After a Kaggle training run finishes:
+
+1. In the Kaggle Output panel, download the adapter folder (the `outputs/adapters/{type}/`
+   subfolder the run saved into).
+2. Copy it somewhere stable on your local machine.
+3. Update `configs/inference_config.yaml`'s `adapter_path` for that modality to point at
+   the downloaded folder.
+4. Restart the relevant process (`backend/app.py` for STT/LLM, `tts_service/app.py` for
+   Chatterbox) — no code changes needed, the new adapter loads on next startup.
+
+> **Memory note:** A Kaggle-trained 7B LLM adapter may not fit on a weak local GPU even
+> with `use_4bit: true`. This is expected — use Inference Test (which forces CPU) to verify
+> the adapter works at all before concluding the local machine is too small.
+
+---
+
 ## Local vs. Kaggle
 
 This platform is built around one real constraint: **local development happens on a weak
@@ -229,3 +338,51 @@ testing.
 **A `GET /favicon.ico 404` line in the server log.**
 Not an error, not related to anything in this project — browsers request this automatically
 on every page load, whether or not a site has one configured. Safe to ignore.
+
+**`ModuleNotFoundError: No module named 'dotenv'` on startup.**
+`python-dotenv` is not installed in the active venv. Fix:
+```powershell
+pip install python-dotenv==1.0.1
+```
+Then confirm your prompt shows `(venv)` — not `(venv-chatterbox)` — before restarting.
+
+**The app starts but the dashboard shows no GPU stats / shows all zeros.**
+Most likely `torch.cuda.is_available()` is returning `False` — meaning the running venv has
+a CPU-only PyTorch build, or CUDA drivers are not visible. Verify:
+```powershell
+python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+# Must print: 2.5.1+cu121 True
+```
+If it prints `False`, reinstall PyTorch with the CUDA index URL (see README Installation).
+
+**Training runs appear in the list but show no metrics / show as "rejected".**
+A run shows as rejected when it had zero actual training steps — either it crashed before
+any checkpoint was saved, or `max_samples` was set so low that the dataset had fewer rows
+than one batch. Check the Active Training log for the real error. Rebuilding the Gold dataset
+with a slightly higher `max_samples` (e.g. 50 instead of 10) usually fixes it.
+
+**`OutOfMemoryError` during training on a local GPU.**
+Three things to try, in order:
+1. Enable `use_4bit: true` in the LoRA & Quantization tab.
+2. Reduce `per_device_train_batch_size` to 1 in the relevant `configs/*.yaml`.
+3. Reduce `max_samples` to process a smaller dataset slice.
+If all three still OOM, the model genuinely doesn't fit locally — use Kaggle instead.
+
+**The Voice Chatbot sends the message but the reply never comes back (spinner forever).**
+Most likely the LLM engine is loading for the first time (downloading model weights can take
+several minutes on first use — cached on subsequent runs). Check the terminal running
+`backend/app.py` for download progress. If the terminal shows no activity at all, check
+`inference_config.yaml`'s `llm.adapter_path` exists on disk.
+
+**Audio recorded from the mic transcribes as empty or garbage.**
+Two common causes:
+1. `ffmpeg` is not installed or not on `PATH` — the browser's WebM/Opus mic recording
+   can't be decoded without it. Verify with `ffmpeg -version`.
+2. The STT adapter was trained on a language that doesn't match the spoken input. Check
+   `configs/stt_config.yaml`'s `language` field.
+
+**How to fully reset the app state (all runs, datasets, deployed adapters).**
+Delete the `outputs/` folder and reset `configs/inference_config.yaml` to the example values.
+This removes all Gold datasets and trained adapters — the base models themselves are cached
+in `~/.cache/huggingface/hub/` and are not affected. Use the `cleanup.ps1` script for a
+guided, selective cleanup instead of deleting everything at once.

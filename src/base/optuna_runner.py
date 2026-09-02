@@ -84,6 +84,7 @@ class OptunaRunner:
         study_name: Optional[str] = None,
         storage: str = "sqlite:///optuna_studies.db",
         on_trial_end: Optional[Callable] = None,
+        custom_name: Optional[str] = None,  # NEW: custom training run name
     ):
         if not OPTUNA_AVAILABLE:
             raise ImportError(
@@ -114,6 +115,7 @@ class OptunaRunner:
         self.metric = metric
         self.direction = direction
         self.on_trial_end = on_trial_end
+        self.custom_name = custom_name  # NEW: store for trial ID generation
         # No mlflow_callback parameter needed here — every TrainingRunner
         # this class creates (in _run_one_trial() below) now auto-attaches
         # MLflow itself, wrapping self.push directly (see training_runner.py).
@@ -124,7 +126,11 @@ class OptunaRunner:
         # Override by passing search_space= to the constructor.
         self.search_space = search_space or _default_search_space()
 
-        self.sweep_id = f"optuna_{model_type}_{uuid.uuid4().hex[:8]}"
+        # NEW: Support custom name in sweep_id
+        if custom_name and custom_name.strip():
+            self.sweep_id = f"{custom_name.strip()}_optuna_{uuid.uuid4().hex[:8]}"
+        else:
+            self.sweep_id = f"optuna_{model_type}_{uuid.uuid4().hex[:8]}"
         self.study_name = study_name or self.sweep_id
 
         # Optuna study — persisted to SQLite so it survives a server restart.
@@ -383,7 +389,11 @@ class OptunaRunner:
         import datetime
         ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         hex6 = uuid.uuid4().hex[:6]
-        return f"{self.model_type}_optuna_t{trial_num:02d}_{ts}_{hex6}"
+        
+        if self.custom_name and self.custom_name.strip():
+            return f"{self.custom_name.strip()}_trial{trial_num:02d}_optuna_{ts}_{hex6}"
+        else:
+            return f"{self.model_type}_optuna_t{trial_num:02d}_{ts}_{hex6}"
 
     @property
     def best_params(self) -> Optional[Dict[str, Any]]:

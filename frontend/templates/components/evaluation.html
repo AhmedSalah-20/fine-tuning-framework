@@ -1,0 +1,244 @@
+<!-- =====================================================================
+     EVALUATION - Real model evaluation on test data
+     Calculate Accuracy, Precision, Recall, F1-Score, detailed metrics
+     ===================================================================== -->
+<section id="page-evaluation" class="tab-content">
+    <div class="tab-header">
+        <div>
+            <h1><i class="fas fa-chart-line"></i> Model Evaluation</h1>
+            <p class="subtitle">Évaluez vos modèles sur un jeu de test pour calculer accuracy, precision, recall, F1-score</p>
+        </div>
+    </div>
+
+    <!-- Info Alert -->
+    <div class="alert alert-info">
+        <i class="fas fa-info-circle"></i>
+        <div>
+            <strong>Cette interface exécute une évaluation réelle de votre modèle</strong>
+            <p>Le modèle sera chargé et exécuté sur un jeu de test pour calculer les métriques de performance réelles (Accuracy, WER, CER, etc.). Cela peut prendre plusieurs minutes selon la taille du dataset.</p>
+        </div>
+    </div>
+
+    <!-- Evaluation Configuration -->
+    <div class="card">
+        <div class="card-header">
+            <h3><i class="fas fa-cogs"></i> Configuration de l'évaluation</h3>
+        </div>
+        <div class="card-body">
+            <div class="form-row">
+                <div class="form-group">
+                    <label for="eval-model-type"><i class="fas fa-cube"></i> Type de modèle *</label>
+                    <select id="eval-model-type" class="input" onchange="loadTrainedModels()">
+                        <option value="">-- Choisir un type --</option>
+                        <option value="stt">STT (Speech-to-Text)</option>
+                        <option value="llm">LLM (Language Model)</option>
+                        <option value="tts">TTS (Text-to-Speech)</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label for="eval-trained-model"><i class="fas fa-robot"></i> Modèle entrainé *</label>
+                    <select id="eval-trained-model" class="input" onchange="showModelMetrics()">
+                        <option value="">-- Sélectionner un modèle --</option>
+                    </select>
+                    <small class="form-hint">Sélectionner pour voir les métriques</small>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Progress -->
+    <div id="eval-progress-card" class="card" style="display: none;">
+        <div class="card-header">
+            <h3><i class="fas fa-spinner fa-spin"></i> Évaluation en cours...</h3>
+        </div>
+        <div class="card-body">
+            <p>Veuillez patienter pendant que le modèle est évalué sur le jeu de test...</p>
+        </div>
+    </div>
+
+    <!-- Results -->
+    <div id="eval-results-container" style="display: none;">
+        
+        <!-- Main Metrics -->
+        <div class="card">
+            <div class="card-header">
+                <h3><i class="fas fa-star"></i> Métriques principales</h3>
+            </div>
+            <div class="card-body">
+                <div class="metrics-grid-large" id="eval-main-metrics">
+                    <!-- Populated dynamically -->
+                </div>
+            </div>
+        </div>
+
+        <!-- Detailed Metrics -->
+        <div class="card">
+            <div class="card-header">
+                <h3><i class="fas fa-list-alt"></i> Métriques détaillées</h3>
+            </div>
+            <div class="card-body">
+                <div class="metrics-grid" id="eval-detailed-metrics">
+                    <!-- Populated dynamically -->
+                </div>
+            </div>
+        </div>
+
+        <!-- Sample Predictions -->
+        <div class="card">
+            <div class="card-header">
+                <h3><i class="fas fa-eye"></i> Exemples de prédictions</h3>
+            </div>
+            <div class="card-body">
+                <div id="eval-samples-container">
+                    <!-- Populated dynamically -->
+                </div>
+            </div>
+        </div>
+
+        <!-- Export -->
+        <div class="card">
+            <div class="card-header">
+                <h3><i class="fas fa-download"></i> Export</h3>
+            </div>
+            <div class="card-body">
+                <button class="btn-secondary" onclick="exportEvaluationJSON()">
+                    <i class="fas fa-file-download"></i> Télécharger rapport (JSON)
+                </button>
+                <button class="btn-secondary" onclick="exportEvaluationCSV()">
+                    <i class="fas fa-file-csv"></i> Télécharger métriques (CSV)
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Error -->
+    <div id="eval-error" class="alert alert-error" style="display: none;">
+        <i class="fas fa-exclamation-triangle"></i>
+        <span id="eval-error-message"></span>
+    </div>
+
+</section>
+
+<style>
+.metrics-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    gap: 15px;
+    margin-bottom: 20px;
+}
+
+.metrics-grid-large {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+    gap: 20px;
+    margin-bottom: 20px;
+}
+
+.metric-card {
+    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+    border-radius: 12px;
+    padding: 25px;
+    color: white;
+    box-shadow: 0 4px 15px rgba(0,0,0,0.1);
+    transition: transform 0.2s;
+}
+
+.metric-card:hover {
+    transform: translateY(-3px);
+}
+
+.metric-card.success {
+    background: linear-gradient(135deg, #11998e 0%, #38ef7d 100%);
+}
+
+.metric-card.warning {
+    background: linear-gradient(135deg, #f093fb 0%, #f5576c 100%);
+}
+
+.metric-card.danger {
+    background: linear-gradient(135deg, #fa709a 0%, #fee140 100%);
+}
+
+.metric-label {
+    font-size: 0.9rem;
+    opacity: 0.9;
+    margin-bottom: 10px;
+    font-weight: 500;
+    text-transform: uppercase;
+}
+
+.metric-value {
+    font-size: 2.5rem;
+    font-weight: 700;
+    margin-bottom: 5px;
+}
+
+.metric-unit {
+    font-size: 1rem;
+    opacity: 0.8;
+}
+
+.sample-item {
+    background: #f8f9fa;
+    border-left: 4px solid #667eea;
+    padding: 15px;
+    margin-bottom: 15px;
+    border-radius: 8px;
+}
+
+.sample-item.correct {
+    border-left-color: #27ae60;
+}
+
+.sample-item.incorrect {
+    border-left-color: #e74c3c;
+}
+
+.sample-label {
+    font-weight: 600;
+    color: #2c3e50;
+    margin-bottom: 8px;
+}
+
+.sample-text {
+    font-family: 'Courier New', monospace;
+    padding: 10px;
+    background: white;
+    border-radius: 4px;
+    margin: 5px 0;
+    border: 2px solid #ddd;
+}
+
+.form-hint {
+    display: block;
+    font-size: 0.85rem;
+    color: #7f8c8d;
+    margin-top: 5px;
+}
+
+.alert {
+    padding: 15px 20px;
+    border-radius: 8px;
+    margin: 20px 0;
+    display: flex;
+    align-items: flex-start;
+    gap: 15px;
+}
+
+.alert-info {
+    background: #d1ecf1;
+    border-left: 4px solid #0c5460;
+    color: #0c5460;
+}
+
+.alert-error {
+    background: #f8d7da;
+    border-left: 4px solid #721c24;
+    color: #721c24;
+}
+
+.alert i {
+    font-size: 1.5rem;
+}
+</style>
+</section>

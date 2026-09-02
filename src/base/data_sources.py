@@ -333,8 +333,17 @@ def resolve_audio_column(dataset, audio_col: str, source: str, path_or_repo: str
 
 def _resolve_via_hf_snapshot(dataset, audio_col: str, hub_repo_id: str):
     from huggingface_hub import snapshot_download
+    import os
     print(f"📁 '{audio_col}' looks like bare filenames — downloading full repo snapshot to resolve real paths...")
-    snapshot_dir = snapshot_download(repo_id=hub_repo_id, repo_type="dataset")
+    # FIXED (2026-09-01): Windows symlink permission error. Force huggingface_hub
+    # to copy files instead of creating symlinks, which would otherwise require
+    # Developer Mode or Administrator privileges on Windows.
+    snapshot_dir = snapshot_download(
+        repo_id=hub_repo_id, 
+        repo_type="dataset",
+        local_dir_use_symlinks=False,  # Disable symlinks
+        token=os.getenv("HF_TOKEN")     # Use token from .env
+    )
     filename_index = _build_filename_index(snapshot_dir)
     print(f"📁 Indexed {len(filename_index)} audio files from the snapshot")
     return _apply_filename_index(dataset, audio_col, filename_index)

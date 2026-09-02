@@ -32,7 +32,7 @@ class BaseEngine(ABC):
         self.device = device
         self.model = None
         self._loaded = False
-        print(f"✅ {self.__class__.__name__} created (device={self.device}, not loaded yet)")
+        print(f"[Engine] {self.__class__.__name__} created (device={self.device}, not loaded yet)")
 
     @abstractmethod
     def load(self):

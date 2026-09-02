@@ -24,8 +24,16 @@
         <label for="dataset-path" style="font-weight: 600; color: #1e293b;">📁 Path :</label>
         <input type="text" id="dataset-path" placeholder="ex: linagora/linto-dataset-audio-ar-tn" style="padding: 10px; border-radius: 6px; border: 1px solid #cbd5e1; background: white; width: 350px;">
         
-        <button class="btn btn-primary" onclick="runPipeline(event)" style="background: #ED1C24; color: white; padding: 10px 20px; border: none; border-radius: 6px; cursor: pointer; font-weight: 600;">
+        <!-- DATASET NAME (NEW) -->
+        <label for="dataset-name" style="font-weight: 600; color: #1e293b;">🏷️ Name :</label>
+        <input type="text" id="dataset-name" placeholder="ex: darija_v1" style="padding: 10px; border-radius: 6px; border: 1px solid #cbd5e1; background: white; width: 200px;">
+        
+        <button class="btn btn-primary" id="btn-start-pipeline" onclick="runPipeline(event)" style="background: #ED1C24; color: white; padding: 10px 20px; border: none; border-radius: 6px; cursor: pointer; font-weight: 600;">
             <i class="fas fa-bolt"></i> Ingest & Process
+        </button>
+        
+        <button class="btn btn-danger" id="btn-stop-pipeline" onclick="stopPipeline(event)" style="display: none; background: #dc2626; color: white; padding: 10px 20px; border: none; border-radius: 6px; cursor: pointer; font-weight: 600;">
+            <i class="fas fa-stop"></i> Stop Preprocessing
         </button>
     </div>
     <!-- ⚙️ MODEL CONFIGURATION — dima meftouha, direct taht Pipeline/Source/Path, tetbadal m3a Pipeline type -->
