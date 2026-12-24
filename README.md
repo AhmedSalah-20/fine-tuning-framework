@@ -1,4 +1,4 @@
-# Ooredoo AI Framework
+# Fine-tuning Framework
 
 A reusable LoRA/QLoRA fine-tuning and data-pipeline platform for building a Tunisian Darija
 voice assistant — speech-to-text, a chat LLM, and text-to-speech, each fine-tuned from open
